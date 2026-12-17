@@ -473,6 +473,22 @@ async fn real_dbus_transport_supports_bluez_operations_and_pairing_agent() {
         .await
         .expect("device");
 
+    // Opt-in compositor smoke uses the public executable with this same
+    // private fixture. It is not a substitute for physical pairing tests.
+    if let Some(binary) = std::env::var_os("BLUET_WAYLAND_SMOKE_BINARY") {
+        let status = tokio::process::Command::new("./scripts/native-smoke.sh")
+            .arg("--wayland")
+            .env("BLUET_BINARY", binary)
+            .status()
+            .await
+            .expect("invoke actual Bluet Wayland smoke");
+        assert!(status.success(), "the native Wayland smoke failed");
+        assert!(
+            state.lock().unwrap().calls.is_empty(),
+            "startup mutated BlueZ"
+        );
+    }
+
     let (service, mut events) = BluetoothService::start();
     let snapshot = wait_for(&mut events, |snapshot| snapshot.available).await;
     assert_eq!(snapshot.devices.len(), 1);

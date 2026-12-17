@@ -1,0 +1,66 @@
+name: Native Wayland smoke
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/wayland-smoke.yml'
+      - 'scripts/native-smoke.sh'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'tests/dbus_integration.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  weston:
+    name: Real Weston display and synthetic BlueZ bus
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install dependencies and a software Wayland lab
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dbus weston mesa-vulkan-drivers \
+            libfontconfig-dev libfreetype-dev libpulse-dev libvulkan-dev \
+            libwayland-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-xkb-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: weston-native-smoke
+      - run: cargo build --locked --bin bluet
+      - name: Render Bluet onto a real Weston Wayland surface
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          export XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=bluet-weston
+          export BLUET_WAYLAND_SMOKE_BINARY="$PWD/target/debug/bluet"
+          export VK_ICD_FILENAMES
+          VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          weston --version
+          weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" \
+            --width=1440 --height=1000 --idle-time=0 --no-config \
+            --log="$XDG_RUNTIME_DIR/weston.log" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; cat "$XDG_RUNTIME_DIR/weston.log"' EXIT
+          for _ in $(seq 1 100); do
+            [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] && break
+            kill -0 "$pid"
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+          dbus-run-session -- sh -c \
+            'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" cargo test --locked --test dbus_integration -- --nocapture'
