@@ -58,6 +58,7 @@ pub fn default_runner() -> PactlRunner {
                     .args(&args)
                     .env("LC_ALL", "C")
                     .stdin(Stdio::null())
+                    .kill_on_drop(true)
                     .output(),
             )
             .await
@@ -458,6 +459,7 @@ fn spawn_monitor(events: mpsc::UnboundedSender<MonitorEvent>) -> tokio::task::Jo
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .spawn();
             let Ok(mut child) = child else {
                 let _ = events.send(MonitorEvent::Closed);
@@ -508,6 +510,7 @@ async fn audio_loop(
         monitor_events = rx;
     }
 
+    let mut watch_events = true;
     loop {
         let deadline = actor.debounce;
         tokio::select! {
@@ -521,16 +524,20 @@ async fn audio_loop(
                 let result = actor.handle(request.command).await;
                 if let Some(reply) = request.reply { let _ = reply.send(result); }
             }
-            event = monitor_events.recv(), if monitor_enabled => {
+            event = monitor_events.recv(), if watch_events => {
                 match event {
                     Some(MonitorEvent::Changed) => {
-                        actor.debounce = Some(tokio::time::Instant::now() + Duration::from_millis(120));
+                        // Coalesce a burst from its first event. Sliding this
+                        // deadline on every event can starve live volume updates.
+                        actor.debounce.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + Duration::from_millis(120)
+                        });
                     }
                     Some(MonitorEvent::Closed) => {
                         actor.debounce = None;
                         actor.refresh().await;
                     }
-                    None => {}
+                    None => watch_events = false,
                 }
             }
             _ = async {
@@ -745,6 +752,34 @@ mod tests {
             assert!(service.set_volume(ADDRESS, f64::NAN).await.is_err());
             service.dispose().await;
         });
+    }
+
+    #[tokio::test]
+    async fn sustained_monitor_activity_does_not_starve_snapshot_refresh() {
+        let runner: PactlRunner = Arc::new(|_| Box::pin(async { Ok("[]".to_string()) }));
+        let (commands, requests) = mpsc::unbounded_channel();
+        let (events, mut snapshots) = mpsc::unbounded_channel();
+        let (changes, monitor) = mpsc::unbounded_channel();
+        let service = tokio::spawn(audio_loop(requests, events, monitor, runner, false));
+        assert!(snapshots.recv().await.unwrap().loading);
+        assert!(snapshots.recv().await.unwrap().available);
+
+        let burst = tokio::spawn(async move {
+            loop {
+                changes.send(MonitorEvent::Changed).unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+        let refreshed = tokio::time::timeout(Duration::from_millis(750), snapshots.recv()).await;
+        burst.abort();
+        drop(commands);
+        service.await.unwrap();
+        assert!(
+            refreshed
+                .expect("ongoing changes blocked the refresh")
+                .unwrap()
+                .available
+        );
     }
 
     #[test]

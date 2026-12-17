@@ -661,13 +661,17 @@ impl BluetApp {
         let name = device.name.clone();
         let selected_id = device.id.clone();
         cx.spawn(async move |this, cx| {
-            let result = async {
+            let result = bluetooth
+                .execute(BluetoothCommand::Pair(selected_id.clone()))
+                .await;
+            let discovery_error = if result.is_ok() {
                 bluetooth
-                    .execute(BluetoothCommand::Pair(selected_id.clone()))
-                    .await?;
-                bluetooth.execute(BluetoothCommand::StopDiscovery).await
-            }
-            .await;
+                    .execute(BluetoothCommand::StopDiscovery)
+                    .await
+                    .err()
+            } else {
+                None
+            };
             this.update(cx, |this, cx| {
                 this.pending = None;
                 match result {
@@ -675,6 +679,11 @@ impl BluetApp {
                         this.selected = Some(selected_id.clone());
                         this.dialog = None;
                         this.notify(format!("{name} paired"), cx);
+                        if let Some(error) = discovery_error {
+                            let warning = format!("Could not stop discovery: {error}");
+                            this.error = Some(warning.clone());
+                            this.log(warning);
+                        }
                     }
                     Err(error) => {
                         this.error = Some(error.clone());

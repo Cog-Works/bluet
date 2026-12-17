@@ -533,6 +533,7 @@ struct PairFinished {
 
 struct Actor {
     connection: Option<Connection>,
+    signal_task: Option<tokio::task::JoinHandle<()>>,
     objects: ManagedObjects,
     since: HashMap<String, u64>,
     owned_discovery: HashSet<String>,
@@ -672,6 +673,45 @@ impl Actor {
         Ok(())
     }
 
+    async fn close_connection(&mut self) {
+        if let Some(task) = self.signal_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        self.connection = None;
+    }
+
+    async fn stop_owned_discovery(&mut self) {
+        for adapter in std::mem::take(&mut self.owned_discovery) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                self.call(&adapter, ADAPTER, "StopDiscovery"),
+            )
+            .await;
+        }
+    }
+
+    async fn reconnect(
+        &mut self,
+        signals: mpsc::UnboundedSender<(u64, SignalEvent)>,
+    ) -> Result<(), String> {
+        if self.pairing.is_some() {
+            return Err("Finish or cancel pairing before reconnecting to Bluetooth".into());
+        }
+        self.stop_owned_discovery().await;
+        self.close_connection().await;
+        self.connect(signals).await;
+        if self.snapshot.available {
+            Ok(())
+        } else {
+            Err(self
+                .snapshot
+                .error
+                .clone()
+                .unwrap_or_else(|| "Bluetooth service is unavailable".into()))
+        }
+    }
+
     async fn connect(&mut self, signals: mpsc::UnboundedSender<(u64, SignalEvent)>) {
         self.generation += 1;
         let generation = self.generation;
@@ -701,7 +741,7 @@ impl Actor {
             }
         };
         let task_tx = signals.clone();
-        tokio::spawn(async move {
+        self.signal_task = Some(tokio::spawn(async move {
             while let Some(message) = stream.next().await {
                 let Ok(message) = message else {
                     let _ = task_tx.send((
@@ -774,7 +814,7 @@ impl Actor {
                 generation,
                 SignalEvent::BusFailed("Bluetooth system bus is unavailable".into()),
             ));
-        });
+        }));
         self.connection = Some(connection);
         self.objects.clear();
         self.since.clear();
@@ -815,6 +855,7 @@ impl Actor {
                 }
             }
             SignalEvent::BusFailed(error) => {
+                self.close_connection().await;
                 self.fail(error);
             }
             SignalEvent::InterfacesAdded { path, interfaces } => {
@@ -947,7 +988,8 @@ impl Actor {
                 if let Some(old) = old.filter(|old| old != &id)
                     && self.owned_discovery.contains(&old)
                 {
-                    let _ = self.call(&old, ADAPTER, "StopDiscovery").await;
+                    let result = self.call(&old, ADAPTER, "StopDiscovery").await;
+                    self.finish_action(result)?;
                     self.owned_discovery.remove(&old);
                 }
                 self.snapshot.adapter_id = Some(id);
@@ -972,10 +1014,13 @@ impl Actor {
                     return Ok(());
                 }
                 let result = self.call(&adapter, ADAPTER, "StopDiscovery").await;
-                self.owned_discovery.remove(&adapter);
                 if let Err(error) = &result {
+                    // We still own the discovery session. Keep it registered
+                    // so another stop, reconnect or orderly shutdown retries.
                     self.snapshot.error = Some(error.clone());
                     self.publish();
+                } else {
+                    self.owned_discovery.remove(&adapter);
                 }
                 result
             }
@@ -1151,15 +1196,8 @@ impl Actor {
                 let _ = reply.send(Err("Pairing was canceled".into()));
             }
         }
-        let adapters: Vec<_> = self.owned_discovery.drain().collect();
-        for adapter in adapters {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                self.call(&adapter, ADAPTER, "StopDiscovery"),
-            )
-            .await;
-        }
-        self.connection = None;
+        self.stop_owned_discovery().await;
+        self.close_connection().await;
     }
 }
 
@@ -1234,6 +1272,7 @@ async fn bluetooth_loop(
     let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
     let mut actor = Actor {
         connection: None,
+        signal_task: None,
         objects: ManagedObjects::new(),
         since: HashMap::new(),
         owned_discovery: HashSet::new(),
@@ -1248,22 +1287,17 @@ async fn bluetooth_loop(
     };
     actor.connect(signal_tx.clone()).await;
 
-    loop {
+    let shutdown_reply = loop {
         tokio::select! {
             request = commands.recv() => {
-                let Some(request) = request else { break };
+                let Some(request) = request else { break None };
                 let reply = request.reply;
                 let command = request.command;
                 match command {
-                    BluetoothCommand::Shutdown => {
-                        actor.shutdown(&mut finished_rx).await;
-                        if let Some(reply) = reply { let _ = reply.send(Ok(())); }
-                        break;
-                    }
+                    BluetoothCommand::Shutdown => break reply,
                     BluetoothCommand::Reconnect => {
-                        actor.connection = None;
-                        actor.connect(signal_tx.clone()).await;
-                        if let Some(reply) = reply { let _ = reply.send(Ok(())); }
+                        let result = actor.reconnect(signal_tx.clone()).await;
+                        if let Some(reply) = reply { let _ = reply.send(result); }
                     }
                     BluetoothCommand::Pair(id) => {
                         if actor.pairing.is_some() {
@@ -1321,6 +1355,10 @@ async fn bluetooth_loop(
                 }
             }
         }
+    };
+    actor.shutdown(&mut finished_rx).await;
+    if let Some(reply) = shutdown_reply {
+        let _ = reply.send(Ok(()));
     }
 }
 
