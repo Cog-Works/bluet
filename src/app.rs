@@ -1,11 +1,12 @@
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, CursorStyle, Div, Entity, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, SharedString, Window, WindowControlArea, div, linear_color_stop,
-    linear_gradient, point, prelude::*, px, relative, size,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point, Render, SharedString, Window, WindowControlArea, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px, relative, size,
 };
 
 use crate::audio::{AudioService, AudioSnapshot, short_profile_label};
@@ -16,6 +17,7 @@ use crate::dither::DitherVariant;
 use crate::icons::Icon;
 use crate::input::{InputEvent, InputFont, InputKind, TextInput};
 use crate::model::{Device, DeviceFilter, DeviceKind, DeviceStatus, filter_devices};
+use crate::obex::{self, OutgoingTransfer, SendRequest, TransferUpdate};
 use crate::theme::C;
 use crate::widgets::{
     ButtonOptions, button, dither_layer, dither_meter, divider, empty_state, icon, icon_button,
@@ -133,6 +135,20 @@ fn status_label(device: &Device) -> &'static str {
     }
 }
 
+struct PreparedTransfer {
+    device_id: String,
+    path: PathBuf,
+}
+
+impl PreparedTransfer {
+    fn label(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Selected file".into())
+    }
+}
+
 pub struct BluetApp {
     bluetooth: BluetoothService,
     audio: AudioService,
@@ -167,6 +183,10 @@ pub struct BluetApp {
     last_prompt_id: Option<u64>,
     root_focus: FocusHandle,
     shutting_down: bool,
+    picking_transfer: bool,
+    prepared_transfer: Option<PreparedTransfer>,
+    outgoing_transfer: Option<OutgoingTransfer>,
+    transfer_status: Option<String>,
 }
 
 impl BluetApp {
@@ -243,6 +263,10 @@ impl BluetApp {
             last_prompt_id: None,
             root_focus: cx.focus_handle(),
             shutting_down: false,
+            picking_transfer: false,
+            prepared_transfer: None,
+            outgoing_transfer: None,
+            transfer_status: None,
         };
 
         cx.spawn(async move |this, cx| {
@@ -331,8 +355,14 @@ impl BluetApp {
         self.shutting_down = true;
         let bluetooth = self.bluetooth.clone();
         let audio = self.audio.clone();
+        let outgoing = self.outgoing_transfer.take();
         cx.spawn(async move |this, cx| {
-            let _ = futures_util::future::join(audio.dispose(), bluetooth.dispose()).await;
+            let stop_transfer = async move {
+                if let Some(transfer) = outgoing {
+                    transfer.cancel_and_wait().await;
+                }
+            };
+            futures_util::future::join3(audio.dispose(), bluetooth.dispose(), stop_transfer).await;
             this.update(cx, |_, cx| cx.quit()).ok();
         })
         .detach();
@@ -939,6 +969,141 @@ impl BluetApp {
         );
     }
 
+    fn transfer_device(&self) -> Option<&Device> {
+        if self.shutting_down
+            || !self.bt.available
+            || !self.power()
+            || std::env::var_os("FLATPAK_ID").is_some()
+        {
+            return None;
+        }
+        self.selected_device().filter(|device| device.paired)
+    }
+
+    fn choose_transfer_file(&mut self, cx: &mut Context<Self>) {
+        if self.picking_transfer || self.outgoing_transfer.is_some() {
+            return;
+        }
+        let Some(device_id) = self.transfer_device().map(|device| device.id.clone()) else {
+            return;
+        };
+        self.picking_transfer = true;
+        self.prepared_transfer = None;
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose one file to send over Bluetooth".into()),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = picker.await;
+            this.update(cx, |this, cx| {
+                this.picking_transfer = false;
+                match result {
+                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                        if this
+                            .transfer_device()
+                            .is_some_and(|device| device.id == device_id)
+                        {
+                            this.prepared_transfer =
+                                paths.pop().map(|path| PreparedTransfer { device_id, path });
+                            this.transfer_status = None;
+                        } else {
+                            this.transfer_status =
+                                Some("The paired device changed. Choose a file again.".into());
+                        }
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        this.transfer_status = Some(format!("Could not choose a file: {error}"));
+                    }
+                    Err(_) => {
+                        this.transfer_status =
+                            Some("The file picker closed without a selection.".into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn send_prepared_transfer(&mut self, cx: &mut Context<Self>) {
+        if self.picking_transfer || self.outgoing_transfer.is_some() {
+            return;
+        }
+        let Some(device) = self.transfer_device().cloned() else {
+            return;
+        };
+        let Some(adapter) = self.adapter() else {
+            return;
+        };
+        let local_address = adapter.address.clone();
+        let Some(prepared) = self.prepared_transfer.take() else {
+            return;
+        };
+        if device.id != prepared.device_id {
+            self.transfer_status = Some("The paired device changed. Choose a file again.".into());
+            cx.notify();
+            return;
+        }
+        let filename = prepared.label();
+        let description = format!("{filename} to {}", device.name);
+        let (transfer, mut updates) = match obex::start_send(SendRequest {
+            local_address,
+            remote_address: device.address,
+            path: prepared.path,
+        }) {
+            Ok(started) => started,
+            Err(error) => {
+                self.transfer_status = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.outgoing_transfer = Some(transfer);
+        self.transfer_status = Some(format!("Connecting to send {description}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            while let Some(update) = updates.recv().await {
+                let finished = matches!(update, TransferUpdate::Finished(_));
+                if this
+                    .update(cx, |this, cx| {
+                        match update {
+                            TransferUpdate::Sending { bytes, total } => {
+                                this.transfer_status = Some(format!(
+                                    "Sending {description}: {bytes} of {total} bytes"
+                                ));
+                            }
+                            TransferUpdate::Finished(result) => {
+                                this.outgoing_transfer = None;
+                                this.transfer_status = Some(match result {
+                                    Ok(()) => format!("Sent {description}."),
+                                    Err(error) => error,
+                                });
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                    || finished
+                {
+                    return;
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.outgoing_transfer = None;
+                this.transfer_status =
+                    Some("The file transfer worker stopped before completion.".into());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         self.menu = false;
@@ -1351,16 +1516,79 @@ impl BluetApp {
             Page::Devices => main = main.child(self.render_devices(cx)),
             Page::Activity => main = main.child(self.render_activity()),
             Page::Settings => main = main.child(self.render_settings(cx)),
-            Page::FileTransfers => {
-                main = main.child(empty_state(
-                    Icon::ArrowLeftRight,
-                    "File transfers are unavailable",
-                    "Bluetooth file transfer support has not been configured in Bluet. Device connections and pairing use the system service.",
-                    None,
-                ))
-            }
+            Page::FileTransfers => main = main.child(self.render_file_transfers(cx)),
         }
         main
+    }
+
+    fn render_file_transfers(&self, cx: &mut Context<Self>) -> Div {
+        let device = self.transfer_device();
+        let supported = std::env::var_os("FLATPAK_ID").is_none();
+        let can_choose =
+            device.is_some() && self.outgoing_transfer.is_none() && !self.picking_transfer;
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(18.0))
+            .rounded(px(8.0))
+            .bg(C::panel())
+            .child(t("Send a file", 16.0, C::fg(), 600.0))
+            .child(t(
+                if !supported {
+                    "Use the native Linux build to send files. Flatpak and incoming transfers aren’t supported yet.".to_owned()
+                } else if let Some(device) = device {
+                    format!("Paired recipient: {}. Pick one file up to 64 MB, then confirm Send.", device.name)
+                } else {
+                    "Power on Bluetooth and select a paired receiving device on the Devices page.".to_owned()
+                },
+                13.0,
+                C::muted(),
+                400.0,
+            ));
+        if let Some(status) = &self.transfer_status {
+            panel = panel.child(t(status.clone(), 13.0, C::fg(), 500.0));
+        }
+        let mut actions = div().flex().items_center().gap(px(8.0)).flex_wrap();
+        if self.outgoing_transfer.is_some() {
+            actions = actions.child(button(
+                "obex-cancel",
+                ButtonOptions::default(),
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(transfer) = this.outgoing_transfer.as_ref() {
+                        transfer.cancel();
+                        this.transfer_status = Some("Canceling transfer…".into());
+                        cx.notify();
+                    }
+                }),
+                t("Cancel transfer", 13.0, C::fg(), 500.0),
+            ));
+        } else if supported {
+            actions = actions.child(button(
+                "obex-choose",
+                ButtonOptions {
+                    disabled: !can_choose,
+                    ..Default::default()
+                },
+                cx.listener(|this, _: &ClickEvent, _, cx| this.choose_transfer_file(cx)),
+                t("Choose file", 13.0, C::fg(), 500.0),
+            ));
+            if let Some(prepared) = &self.prepared_transfer {
+                let is_current = device.is_some_and(|device| device.id == prepared.device_id);
+                panel = panel.child(t(prepared.label(), 13.0, C::muted(), 400.0));
+                actions = actions.child(button(
+                    "obex-send",
+                    ButtonOptions {
+                        primary: true,
+                        disabled: !can_choose || !is_current,
+                        ..Default::default()
+                    },
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.send_prepared_transfer(cx)),
+                    t("Send", 13.0, gpui::white(), 600.0),
+                ));
+            }
+        }
+        panel.child(actions)
     }
 
     fn render_devices(&mut self, cx: &mut Context<Self>) -> AnyElement {
