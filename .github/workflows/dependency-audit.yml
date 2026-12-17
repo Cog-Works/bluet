@@ -1,0 +1,48 @@
+name: Rust dependency audit
+
+on:
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'vendor/**'
+      - '.github/workflows/dependency-audit.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'vendor/**'
+      - '.github/workflows/dependency-audit.yml'
+  schedule:
+    - cron: '17 7 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rustsec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Audit committed lockfile without running project code
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cd "$tmp"
+          archive=cargo-audit-x86_64-unknown-linux-musl-v0.23.0
+          curl --proto '=https' --fail --silent --show-error --location --retry 3 --retry-connrefused \
+            --max-time 120 "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$archive.tgz" \
+            --output "$archive.tgz"
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  $archive.tgz" | sha256sum --check -
+          tar --no-same-owner --extract --gzip --file "$archive.tgz" "$archive/cargo-audit"
+          git clone --depth 1 https://github.com/RustSec/advisory-db.git advisory-db
+          git -C advisory-db rev-parse HEAD
+          "./$archive/cargo-audit" audit --db "$tmp/advisory-db" --no-fetch --file "$GITHUB_WORKSPACE/Cargo.lock"
