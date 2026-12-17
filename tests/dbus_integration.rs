@@ -1,3 +1,6 @@
+#[path = "fixtures/obex.rs"]
+mod obex;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

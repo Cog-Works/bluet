@@ -5,5 +5,6 @@ pub mod dither;
 pub mod icons;
 pub mod input;
 pub mod model;
+pub mod obex;
 pub mod theme;
 pub mod widgets;
