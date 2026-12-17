@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bluet::obex::{SendRequest, TransferUpdate, start_send};
 use tokio::sync::mpsc;
-use zbus::{Connection, OwnedObjectPath, OwnedVariant, interface};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant, interface};
 
 const LOCAL: &str = "AA:BB:CC:DD:EE:FF";
 const REMOTE: &str = "11:22:33:44:55:66";
@@ -18,7 +18,6 @@ const TRANSFER: &str = "/org/bluez/obex/client/session1/transfer1";
 struct State {
     calls: Vec<&'static str>,
     chosen_path: Option<PathBuf>,
-    reads: u32,
     hold: bool,
     fail: bool,
 }
@@ -40,7 +39,6 @@ impl Client {
         }
         let mut state = self.0.lock().unwrap();
         state.calls.push("CreateSession");
-        state.reads = 0;
         Ok(SESSION.try_into().unwrap())
     }
 
@@ -53,39 +51,58 @@ impl Client {
 struct ObjectPush(Arc<Mutex<State>>);
 #[interface(name = "org.bluez.obex.ObjectPush1")]
 impl ObjectPush {
-    fn send_file(&self, source: &str) -> (OwnedObjectPath, HashMap<String, OwnedVariant>) {
-        let mut state = self.0.lock().unwrap();
-        assert_eq!(
-            state.chosen_path.as_deref(),
-            Some(std::path::Path::new(source))
-        );
-        state.calls.push("SendFile");
-        (TRANSFER.try_into().unwrap(), HashMap::new())
+    async fn send_file(
+        &self,
+        source: &str,
+        #[zbus(connection)] bus: &Connection,
+    ) -> zbus::fdo::Result<(OwnedObjectPath, HashMap<String, OwnedVariant>)> {
+        let (hold, fail) = {
+            let mut state = self.0.lock().unwrap();
+            assert_eq!(
+                state.chosen_path.as_deref(),
+                Some(std::path::Path::new(source))
+            );
+            state.calls.push("SendFile");
+            (state.hold, state.fail)
+        };
+        if !hold {
+            // Simulate a short file: completion arrives even before SendFile
+            // responds. There are no pollable transfer status properties.
+            let terminal = if fail { "error" } else { "complete" };
+            let status = OwnedVariant::try_from(Variant::from(terminal)).unwrap();
+            bus.emit_signal(
+                None::<&str>,
+                TRANSFER,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                &(
+                    "org.bluez.obex.Transfer1",
+                    HashMap::from([("Status", status)]),
+                    Vec::<String>::new(),
+                ),
+            )
+            .await
+            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+        }
+        Ok((
+            TRANSFER.try_into().unwrap(),
+            HashMap::from([
+                (
+                    "Status".into(),
+                    OwnedVariant::try_from(Variant::from("active")).unwrap(),
+                ),
+                (
+                    "Transferred".into(),
+                    OwnedVariant::try_from(Variant::from(3u64)).unwrap(),
+                ),
+            ]),
+        ))
     }
 }
 
 struct Transfer(Arc<Mutex<State>>);
 #[interface(name = "org.bluez.obex.Transfer1")]
 impl Transfer {
-    #[zbus(property)]
-    fn status(&self) -> String {
-        let mut state = self.0.lock().unwrap();
-        state.reads += 1;
-        if state.fail {
-            "error"
-        } else if state.hold || state.reads == 1 {
-            "active"
-        } else {
-            "complete"
-        }
-        .into()
-    }
-
-    #[zbus(property)]
-    fn transferred(&self) -> u64 {
-        3
-    }
-
     fn cancel(&self) {
         self.0.lock().unwrap().calls.push("Cancel");
     }
@@ -192,6 +209,10 @@ async fn private_bus_passes_only_the_selected_file_and_cleans_up_success_cancel_
         state.fail = true;
     }
     let (_transfer, mut events) = start_send(request()).unwrap();
+    assert!(matches!(
+        update(&mut events).await,
+        TransferUpdate::Sending { .. }
+    ));
     assert!(matches!(
         update(&mut events).await,
         TransferUpdate::Finished(Err(_))

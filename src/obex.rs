@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use tokio::sync::{mpsc, oneshot, watch};
-use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
+use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
 const OBEX: &str = "org.bluez.obex";
 const ROOT: &str = "/org/bluez/obex";
@@ -136,8 +137,40 @@ async fn send_file(
     )
     .await?;
     let transfer = async {
-        let push = call(Proxy::new(&connection, OBEX, &session, PUSH), &mut canceled).await?;
-        let (path, _) = call(
+        // BlueZ can emit a terminal status and immediately remove the transfer
+        // object. Match this exact session and daemon before asking it to send,
+        // so even tiny files cannot finish during setup and lose their result.
+        let bus = call(
+            Proxy::new(
+                &connection,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            ),
+            &mut canceled,
+        )
+        .await?;
+        let owner: String = call(bus.call("GetNameOwner", &(OBEX,)), &mut canceled).await?;
+        let rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(owner.as_str())
+            .path_namespace(session.as_str())
+            .interface(PROPERTIES)
+            .member("PropertiesChanged")
+            .arg(0, TRANSFER)
+            .build()
+            .map_err(|error| format!("Could not monitor the Bluetooth transfer: {error}"))?;
+        let mut changes = call(
+            MessageStream::for_match_rule(rule, &connection, None),
+            &mut canceled,
+        )
+        .await?;
+        let push = call(
+            Proxy::new(&connection, owner.as_str(), &session, PUSH),
+            &mut canceled,
+        )
+        .await?;
+        let (path, initial) = call(
             push.call::<_, _, (OwnedObjectPath, HashMap<String, OwnedVariant>)>(
                 "SendFile",
                 &(file.as_str(),),
@@ -145,20 +178,15 @@ async fn send_file(
             &mut canceled,
         )
         .await?;
-        let status = call(
-            Proxy::new(&connection, OBEX, &path, PROPERTIES),
-            &mut canceled,
-        )
-        .await?;
         let result = tokio::time::timeout(
             MAX_TRANSFER,
-            monitor(&status, &mut canceled, updates, total),
+            monitor(&mut changes, &path, initial, &mut canceled, updates, total),
         )
         .await
         .unwrap_or_else(|_| Err("Bluetooth file transfer timed out.".into()));
         if result.is_err() {
             let _ = tokio::time::timeout(CLEANUP_TIMEOUT, async {
-                let transfer = Proxy::new(&connection, OBEX, path, TRANSFER).await?;
+                let transfer = Proxy::new(&connection, owner.as_str(), path, TRANSFER).await?;
                 transfer.call::<_, _, ()>("Cancel", &()).await
             })
             .await;
@@ -177,15 +205,15 @@ async fn send_file(
 }
 
 async fn monitor(
-    proxy: &Proxy<'_>,
+    changes: &mut MessageStream,
+    path: &OwnedObjectPath,
+    mut state: HashMap<String, OwnedVariant>,
     canceled: &mut watch::Receiver<bool>,
     updates: &mpsc::UnboundedSender<TransferUpdate>,
     total: u64,
 ) -> Result<(), String> {
     let mut last = None;
     loop {
-        let state: HashMap<String, OwnedVariant> =
-            call(proxy.call("GetAll", &(TRANSFER,)), canceled).await?;
         match state
             .get("Status")
             .and_then(|value| <&str>::try_from(value).ok())
@@ -194,7 +222,7 @@ async fn monitor(
             Some("error") => {
                 return Err("The receiving device did not complete the transfer.".into());
             }
-            Some("queued" | "active" | "suspended") => {}
+            None | Some("queued" | "active" | "suspended") => {}
             _ => return Err("The Bluetooth service returned an unknown transfer status.".into()),
         }
         let bytes = state
@@ -206,10 +234,25 @@ async fn monitor(
             let _ = updates.send(TransferUpdate::Sending { bytes, total });
             last = Some(bytes);
         }
-        tokio::select! {
+
+        let message = tokio::select! {
             biased;
             _ = canceled.wait_for(|value| *value) => return Err("File transfer canceled.".into()),
-            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            result = changes.next() => result
+                .ok_or("The Bluetooth service stopped during the transfer.")?
+                .map_err(|error| format!("Bluetooth file transfer stopped: {error}"))?,
+        };
+        if message.header().path().map(|p| p.as_str()) != Some(path.as_str()) {
+            continue;
+        }
+        type PropertyChanges = (String, HashMap<String, OwnedVariant>, Vec<String>);
+        if let Ok((interface, delta, invalidated)) = message.body().deserialize::<PropertyChanges>()
+            && interface == TRANSFER
+        {
+            state.extend(delta);
+            for name in invalidated {
+                state.remove(&name);
+            }
         }
     }
 }
