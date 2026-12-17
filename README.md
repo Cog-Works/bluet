@@ -99,6 +99,13 @@ The unit tests cover device filtering, BlueZ property mapping, audio parsing, th
 
 The native smoke test opens the real GPUI window against the installed service, checks that it renders and stays up, and compares adapter and device state before and after. Under Hyprland it can also grab a screenshot with `grim`. It stays away from power, discovery, pairing, connection, trust, removal and audio write controls on purpose.
 
+For a Wayland compositor report, run `./scripts/native-smoke.sh --wayland` from
+that desktop after building Bluet. This disables X11 fallback and requires both
+an xdg window configuration and a submitted Wayland buffer. Share your distro,
+compositor/version, and whether startup, resizing, DPI scaling, menus and the
+native file picker work. The headless Weston CI uses a fake BlueZ bus; it does
+not replace real GNOME, Plasma, Sway, Hyprland, or Bluetooth hardware reports.
+
 `scripts/parity-check.py` compares a screenshot region by region against the committed reference frame. It corrects for the small, constant offset in where a live window lands, so a layout regression fails loudly instead of getting lost in the flat backgrounds. Point it at whichever frame `native-smoke.sh --capture` produced.
 
 ## Arch Linux package

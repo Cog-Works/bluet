@@ -6,7 +6,19 @@ set -euo pipefail
 project="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 binary="${BLUET_BINARY:-$project/target/release/bluet}"
 capture=0
-[[ "${1:-}" == "--capture" ]] && capture=1
+wayland=0
+case "${1:-}" in
+  "") ;;
+  --capture) capture=1 ;;
+  --wayland) wayland=1 ;;
+  *) echo "Usage: $0 [--capture|--wayland]" >&2; exit 2 ;;
+esac
+if (( wayland )); then
+  if [[ -z "${WAYLAND_DISPLAY:-}" || -z "${XDG_RUNTIME_DIR:-}" ]]; then
+    echo "--wayland needs a real Wayland compositor session." >&2
+    exit 1
+  fi
+fi
 
 if [[ ! -x "$binary" ]]; then
   echo "Build Bluet first: cargo build --release" >&2
@@ -39,9 +51,34 @@ print(json.dumps(state, sort_keys=True))
 
 before="$(snapshot_bluez)"
 log="$(mktemp "${TMPDIR:-/tmp}/bluet-smoke-XXXXXX.log")"
-"$binary" >"$log" 2>&1 &
+if (( wayland )); then
+  # Prevent a successful X11 fallback from being mistaken for Wayland.
+  env -u DISPLAY WAYLAND_DEBUG=client "$binary" >"$log" 2>&1 &
+else
+  "$binary" >"$log" 2>&1 &
+fi
 pid=$!
-sleep 4
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+if (( wayland )); then
+  # A process remaining alive is not enough. Verify that the compositor
+  # configured its xdg window and GPUI submitted an actual Wayland buffer.
+  for _ in $(seq 1 120); do
+    if grep -Eq 'xdg_toplevel[@#][0-9]+\.configure\(' "$log" &&
+      grep -Eq 'wl_surface[@#][0-9]+\.attach\(wl_buffer[@#][0-9]+' "$log"; then
+      break
+    fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.25
+  done
+  if ! grep -Eq 'xdg_toplevel[@#][0-9]+\.configure\(' "$log" ||
+    ! grep -Eq 'wl_surface[@#][0-9]+\.attach\(wl_buffer[@#][0-9]+' "$log"; then
+    echo "Did not observe Wayland window configuration and a rendered buffer:" >&2
+    tail -n 80 "$log" >&2
+    exit 1
+  fi
+else
+  sleep 4
+fi
 
 if ! kill -0 "$pid" 2>/dev/null; then
   echo "Bluet exited during startup:" >&2
@@ -49,7 +86,7 @@ if ! kill -0 "$pid" 2>/dev/null; then
   exit 1
 fi
 
-if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null; then
+if (( capture )) && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null; then
   address="$(hyprctl clients -j | python3 -c '
 import json, sys
 pid = int(sys.argv[1])
@@ -119,6 +156,7 @@ for _ in $(seq 1 50); do
 done
 kill -9 "$pid" 2>/dev/null || true
 wait "$pid" 2>/dev/null || true
+trap - EXIT
 
 after="$(snapshot_bluez)"
 if [[ "$before" != "$after" ]]; then
@@ -127,4 +165,8 @@ if [[ "$before" != "$after" ]]; then
   exit 1
 fi
 
-echo "PASS native startup renders with the live BlueZ service and leaves adapter/device state unchanged."
+if (( wayland )); then
+  echo "PASS compositor configured the native Wayland window and Bluet submitted a buffer."
+fi
+echo "PASS native startup leaves the service's adapter/device state unchanged."
+rm -f "$log"
