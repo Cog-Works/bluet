@@ -24,6 +24,8 @@ struct State {
     powered: bool,
     discoverable: bool,
     discovering: bool,
+    discovery_owner: Option<String>,
+    fail_next_stop: bool,
     connected: bool,
     paired: bool,
     trusted: bool,
@@ -136,12 +138,14 @@ impl Adapter {
 
     async fn start_discovery(
         &mut self,
+        #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
         {
             let mut state = self.state.lock().unwrap();
             state.calls.push("StartDiscovery".into());
             state.discovering = true;
+            state.discovery_owner = header.sender().map(|sender| sender.to_string());
         }
         emit_changed(
             &emitter,
@@ -159,6 +163,11 @@ impl Adapter {
         {
             let mut state = self.state.lock().unwrap();
             state.calls.push("StopDiscovery".into());
+            if std::mem::take(&mut state.fail_next_stop) {
+                return Err(zbus::fdo::Error::Failed(
+                    "temporary scan stop failure".into(),
+                ));
+            }
             state.discovering = false;
         }
         emit_changed(
@@ -600,6 +609,67 @@ async fn real_dbus_transport_supports_bluez_operations_and_pairing_agent() {
             "missing {expected} in {calls:?}"
         );
     }
+
+    for attempt in 0..2 {
+        service
+            .execute(BluetoothCommand::StartDiscovery)
+            .await
+            .unwrap();
+        wait_for(&mut events, |snapshot| {
+            snapshot
+                .adapters
+                .first()
+                .is_some_and(|adapter| adapter.discovering)
+        })
+        .await;
+        let prior_owner = state.lock().unwrap().discovery_owner.clone().unwrap();
+        if attempt == 0 {
+            state.lock().unwrap().fail_next_stop = true;
+            assert!(
+                service
+                    .execute(BluetoothCommand::StopDiscovery)
+                    .await
+                    .is_err()
+            );
+            assert!(state.lock().unwrap().discovering);
+        }
+        service.execute(BluetoothCommand::Reconnect).await.unwrap();
+        assert!(
+            !state.lock().unwrap().discovering,
+            "reconnect must stop Bluet's own scan"
+        );
+        let bus = Proxy::new(
+            &connection,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !bus
+                    .call::<_, _, bool>("NameHasOwner", &(prior_owner.as_str(),))
+                    .await
+                    .unwrap()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the old signal stream's D-Bus connection did not close");
+    }
+
+    connection.release_name("org.bluez").await.unwrap();
+    assert!(service.execute(BluetoothCommand::Reconnect).await.is_err());
+    wait_for(&mut events, |snapshot| {
+        !snapshot.loading && !snapshot.available
+    })
+    .await;
+    connection.request_name("org.bluez").await.unwrap();
+    wait_for(&mut events, |snapshot| snapshot.available).await;
 
     service.dispose().await;
 }
