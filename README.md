@@ -99,6 +99,13 @@ The unit tests cover device filtering, BlueZ property mapping, audio parsing, th
 
 The native smoke test opens the real GPUI window against the installed service, checks that it renders and stays up, and compares adapter and device state before and after. Under Hyprland it can also grab a screenshot with `grim`. It stays away from power, discovery, pairing, connection, trust, removal and audio write controls on purpose.
 
+For a Wayland compositor report, run `./scripts/native-smoke.sh --wayland` from
+that desktop after building Bluet. This disables X11 fallback and requires both
+an xdg window configuration and a submitted Wayland buffer. Share your distro,
+compositor/version, and whether startup, resizing, DPI scaling, menus and the
+native file picker work. The headless Weston CI uses a fake BlueZ bus; it does
+not replace real GNOME, Plasma, Sway, Hyprland, or Bluetooth hardware reports.
+
 `scripts/parity-check.py` compares a screenshot region by region against the committed reference frame. It corrects for the small, constant offset in where a live window lands, so a layout regression fails loudly instead of getting lost in the flat backgrounds. Point it at whichever frame `native-smoke.sh --capture` produced.
 
 ## Arch Linux package
@@ -195,7 +202,11 @@ The module is opt-in. It installs Bluet, turns on `hardware.bluetooth.enable`, a
 - Volume, mute and audio profiles apply to the selected Bluetooth output or card. Dragging the volume slider commits once, when you let go. If an audio control isn't available, the app tells you why.
 - Activity logs the changes Bluet sees while it's open. When battery, signal or connection time is unknown, it says so instead of guessing.
 
-File transfers aren't implemented. The UI says so and doesn't pretend it can send files. Layout, colors, typography and icons follow the Pen reference, and ordered-dither accents give texture to the sidebar, inspector, selected device, device halo, primary buttons, battery meter and pairing panels. The reference exports are in `design/`.
+On native Linux with BlueZ OBEX available, select a paired recipient, open **File transfers**, choose one file up to 64 MB, and confirm **Send**. The receiver may need to accept it. Bluet reports completion only once BlueZ confirms it. File transfers are not available in the Flatpak build.
+
+To receive, select the paired sender, open **File transfers**, and click **Choose folder and listen**. Bluet listens for one file for up to two minutes. Check the sender, filename, size and save folder, then choose **Accept this file** or **Decline**. Unknown-size transfers, files above 64 MiB and unapproved offers are rejected. Bluet stages the file privately and never replaces an existing file. If another Bluetooth receiving app already owns the BlueZ agent, quit it before listening. Bluet does not change the daemon's own acceptance settings.
+
+Layout, colors, typography and icons follow the Pen reference, and ordered-dither accents give texture to the sidebar, inspector, selected device, device halo, primary buttons, battery meter and pairing panels. The reference exports are in `design/`.
 
 The dither effects are a Rust adaptation of [dither-kit-rs](https://github.com/DeepanshuMishraa/dither-kit-rs)'s Bayer8 technique and field vocabulary. Textures are generated deterministically and cached as native GPUI images behind text and controls, with no animation loop. The upstream MIT license is in `assets/licenses/DitherKit-LICENSE`.
 

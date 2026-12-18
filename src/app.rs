@@ -1,11 +1,12 @@
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, CursorStyle, Div, Entity, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, SharedString, Window, WindowControlArea, div, linear_color_stop,
-    linear_gradient, point, prelude::*, px, relative, size,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point, Render, SharedString, Window, WindowControlArea, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px, relative, size,
 };
 
 use crate::audio::{AudioService, AudioSnapshot, short_profile_label};
@@ -16,6 +17,8 @@ use crate::dither::DitherVariant;
 use crate::icons::Icon;
 use crate::input::{InputEvent, InputFont, InputKind, TextInput};
 use crate::model::{Device, DeviceFilter, DeviceKind, DeviceStatus, filter_devices};
+use crate::obex::inbound::{self, IncomingTransfer, ReceiveRequest, ReceiveUpdate};
+use crate::obex::{self, OutgoingTransfer, SendRequest, TransferUpdate};
 use crate::theme::C;
 use crate::widgets::{
     ButtonOptions, button, dither_layer, dither_meter, divider, empty_state, icon, icon_button,
@@ -133,6 +136,20 @@ fn status_label(device: &Device) -> &'static str {
     }
 }
 
+struct PreparedTransfer {
+    device_id: String,
+    path: PathBuf,
+}
+
+impl PreparedTransfer {
+    fn label(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Selected file".into())
+    }
+}
+
 pub struct BluetApp {
     bluetooth: BluetoothService,
     audio: AudioService,
@@ -167,6 +184,15 @@ pub struct BluetApp {
     last_prompt_id: Option<u64>,
     root_focus: FocusHandle,
     shutting_down: bool,
+    picking_transfer: bool,
+    prepared_transfer: Option<PreparedTransfer>,
+    outgoing_transfer: Option<OutgoingTransfer>,
+    transfer_status: Option<String>,
+    incoming_transfer: Option<IncomingTransfer>,
+    incoming_peer_id: Option<String>,
+    incoming_destination: Option<PathBuf>,
+    receive_status: Option<String>,
+    receive_offer: Option<(String, u64)>,
 }
 
 impl BluetApp {
@@ -243,6 +269,15 @@ impl BluetApp {
             last_prompt_id: None,
             root_focus: cx.focus_handle(),
             shutting_down: false,
+            picking_transfer: false,
+            prepared_transfer: None,
+            outgoing_transfer: None,
+            transfer_status: None,
+            incoming_transfer: None,
+            incoming_peer_id: None,
+            incoming_destination: None,
+            receive_status: None,
+            receive_offer: None,
         };
 
         cx.spawn(async move |this, cx| {
@@ -331,8 +366,25 @@ impl BluetApp {
         self.shutting_down = true;
         let bluetooth = self.bluetooth.clone();
         let audio = self.audio.clone();
+        let outgoing = self.outgoing_transfer.take();
+        let incoming = self.incoming_transfer.take();
         cx.spawn(async move |this, cx| {
-            let _ = futures_util::future::join(audio.dispose(), bluetooth.dispose()).await;
+            let stop_transfer = async move {
+                futures_util::future::join(
+                    async {
+                        if let Some(transfer) = outgoing {
+                            transfer.cancel_and_wait().await;
+                        }
+                    },
+                    async {
+                        if let Some(transfer) = incoming {
+                            transfer.cancel_and_wait().await;
+                        }
+                    },
+                )
+                .await;
+            };
+            futures_util::future::join3(audio.dispose(), bluetooth.dispose(), stop_transfer).await;
             this.update(cx, |_, cx| cx.quit()).ok();
         })
         .detach();
@@ -411,6 +463,9 @@ impl BluetApp {
         };
         self.previous = Some(snapshot.clone());
         self.bt = snapshot;
+        if self.incoming_transfer.is_some() && !self.selected_is_receiving_peer() {
+            self.cancel_receive();
+        }
         if self
             .pair_id
             .as_ref()
@@ -948,7 +1003,303 @@ impl BluetApp {
         );
     }
 
+    fn transfer_device(&self) -> Option<&Device> {
+        if self.shutting_down
+            || !self.bt.available
+            || !self.power()
+            || std::env::var_os("FLATPAK_ID").is_some()
+        {
+            return None;
+        }
+        self.selected_device().filter(|device| device.paired)
+    }
+
+    fn choose_transfer_file(&mut self, cx: &mut Context<Self>) {
+        if self.picking_transfer
+            || self.outgoing_transfer.is_some()
+            || self.incoming_transfer.is_some()
+        {
+            return;
+        }
+        let Some(device_id) = self.transfer_device().map(|device| device.id.clone()) else {
+            return;
+        };
+        self.picking_transfer = true;
+        self.prepared_transfer = None;
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose one file to send over Bluetooth".into()),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = picker.await;
+            this.update(cx, |this, cx| {
+                this.picking_transfer = false;
+                match result {
+                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                        if this
+                            .transfer_device()
+                            .is_some_and(|device| device.id == device_id)
+                        {
+                            this.prepared_transfer =
+                                paths.pop().map(|path| PreparedTransfer { device_id, path });
+                            this.transfer_status = None;
+                        } else {
+                            this.transfer_status =
+                                Some("The paired device changed. Choose a file again.".into());
+                        }
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        this.transfer_status = Some(format!("Could not choose a file: {error}"));
+                    }
+                    Err(_) => {
+                        this.transfer_status =
+                            Some("The file picker closed without a selection.".into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn send_prepared_transfer(&mut self, cx: &mut Context<Self>) {
+        if self.picking_transfer
+            || self.outgoing_transfer.is_some()
+            || self.incoming_transfer.is_some()
+        {
+            return;
+        }
+        let Some(device) = self.transfer_device().cloned() else {
+            return;
+        };
+        let Some(adapter) = self.adapter() else {
+            return;
+        };
+        let local_address = adapter.address.clone();
+        let Some(prepared) = self.prepared_transfer.take() else {
+            return;
+        };
+        if device.id != prepared.device_id {
+            self.transfer_status = Some("The paired device changed. Choose a file again.".into());
+            cx.notify();
+            return;
+        }
+        let filename = prepared.label();
+        let description = format!("{filename} to {}", device.name);
+        let (transfer, mut updates) = match obex::start_send(SendRequest {
+            local_address,
+            remote_address: device.address,
+            path: prepared.path,
+        }) {
+            Ok(started) => started,
+            Err(error) => {
+                self.transfer_status = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.outgoing_transfer = Some(transfer);
+        self.transfer_status = Some(format!("Connecting to send {description}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            while let Some(update) = updates.recv().await {
+                let finished = matches!(update, TransferUpdate::Finished(_));
+                if this
+                    .update(cx, |this, cx| {
+                        match update {
+                            TransferUpdate::Sending { bytes, total } => {
+                                this.transfer_status = Some(format!(
+                                    "Sending {description}: {bytes} of {total} bytes"
+                                ));
+                            }
+                            TransferUpdate::Finished(result) => {
+                                this.outgoing_transfer = None;
+                                this.transfer_status = Some(match result {
+                                    Ok(()) => format!("Sent {description}."),
+                                    Err(error) => error,
+                                });
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                    || finished
+                {
+                    return;
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.outgoing_transfer = None;
+                this.transfer_status =
+                    Some("The file transfer worker stopped before completion.".into());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn choose_receive_folder(&mut self, cx: &mut Context<Self>) {
+        if self.picking_transfer
+            || self.outgoing_transfer.is_some()
+            || self.incoming_transfer.is_some()
+        {
+            return;
+        }
+        let Some(device_id) = self.transfer_device().map(|device| device.id.clone()) else {
+            return;
+        };
+        self.picking_transfer = true;
+        self.receive_status = None;
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a folder for one approved Bluetooth file".into()),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let selected = picker.await;
+            this.update(cx, |this, cx| {
+                this.picking_transfer = false;
+                if this.page != Page::FileTransfers {
+                    cx.notify();
+                    return;
+                }
+                match selected {
+                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                        if let Some(folder) = paths.pop() {
+                            this.listen_for_file(device_id, folder, cx);
+                        }
+                    }
+                    Ok(Ok(_)) => (),
+                    Ok(Err(error)) => {
+                        this.receive_status = Some(format!("Could not choose a folder: {error}"))
+                    }
+                    Err(_) => {
+                        this.receive_status =
+                            Some("The folder picker closed without a selection.".into())
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn listen_for_file(&mut self, device_id: String, destination: PathBuf, cx: &mut Context<Self>) {
+        let Some(device) = self
+            .transfer_device()
+            .filter(|device| device.id == device_id)
+        else {
+            self.receive_status = Some("The paired device changed. Choose a folder again.".into());
+            return;
+        };
+        let Some(adapter) = self.adapter() else {
+            return;
+        };
+        let peer = device.name.clone();
+        let request = ReceiveRequest {
+            local_address: adapter.address.clone(),
+            peer_address: device.address.clone(),
+            destination: destination.clone(),
+        };
+        let (transfer, mut updates) = match inbound::start_receive(request) {
+            Ok(started) => started,
+            Err(error) => {
+                self.receive_status = Some(error);
+                return;
+            }
+        };
+        self.incoming_transfer = Some(transfer);
+        self.incoming_peer_id = Some(device_id);
+        self.incoming_destination = Some(destination);
+        self.receive_offer = None;
+        self.receive_status = Some(format!("Starting to listen for {peer}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            while let Some(update) = updates.recv().await {
+                let finished = matches!(update, ReceiveUpdate::Finished(_));
+                if this.update(cx, |this, cx| {
+                    match update {
+                        ReceiveUpdate::Listening => {
+                            this.receive_status = Some(format!("Listening for one file from {peer}. Nothing is accepted automatically."));
+                        }
+                        ReceiveUpdate::Offer { name, size } => {
+                            if this.page != Page::FileTransfers || !this.selected_is_receiving_peer() {
+                                this.cancel_receive();
+                            } else if this.receive_status.as_deref() != Some("Stopping receive…") {
+                                this.receive_offer = Some((name, size));
+                                this.receive_status = Some(format!("{peer} wants to send a file."));
+                            }
+                        }
+                        ReceiveUpdate::Receiving => {
+                            this.receive_offer = None;
+                            this.receive_status = Some(format!("Receiving from {peer}…"));
+                        }
+                        ReceiveUpdate::Finished(result) => {
+                            this.finish_receive(match result {
+                                Ok(path) => format!("Received {}.", path.display()),
+                                Err(error) => error,
+                            });
+                        }
+                    }
+                    cx.notify();
+                }).is_err() || finished { return; }
+            }
+            this.update(cx, |this, cx| {
+                this.finish_receive("The receive worker stopped before completion.".into());
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    fn selected_is_receiving_peer(&self) -> bool {
+        self.transfer_device()
+            .is_some_and(|device| Some(&device.id) == self.incoming_peer_id.as_ref())
+    }
+
+    fn accept_receive(&mut self) {
+        if self.receive_offer.is_some()
+            && self.selected_is_receiving_peer()
+            && self
+                .incoming_transfer
+                .as_mut()
+                .is_some_and(IncomingTransfer::approve)
+        {
+            self.receive_offer = None;
+            self.receive_status = Some("Accepting the approved file…".into());
+        } else {
+            self.cancel_receive();
+        }
+    }
+
+    fn cancel_receive(&mut self) {
+        if let Some(transfer) = &self.incoming_transfer {
+            transfer.cancel();
+            self.receive_offer = None;
+            self.receive_status = Some("Stopping receive…".into());
+        }
+    }
+
+    fn finish_receive(&mut self, status: String) {
+        self.incoming_transfer = None;
+        self.incoming_peer_id = None;
+        self.incoming_destination = None;
+        self.receive_offer = None;
+        self.receive_status = Some(status);
+    }
+
     fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page != Page::FileTransfers {
+            self.cancel_receive();
+        }
         self.page = page;
         self.menu = false;
         self.dropdown = None;
@@ -1360,16 +1711,180 @@ impl BluetApp {
             Page::Devices => main = main.child(self.render_devices(cx)),
             Page::Activity => main = main.child(self.render_activity()),
             Page::Settings => main = main.child(self.render_settings(cx)),
-            Page::FileTransfers => {
-                main = main.child(empty_state(
-                    Icon::ArrowLeftRight,
-                    "File transfers are unavailable",
-                    "Bluetooth file transfer support has not been configured in Bluet. Device connections and pairing use the system service.",
-                    None,
-                ))
-            }
+            Page::FileTransfers => main = main.child(self.render_file_transfers(cx)),
         }
         main
+    }
+
+    fn render_file_transfers(&self, cx: &mut Context<Self>) -> AnyElement {
+        let device = self.transfer_device();
+        let supported = std::env::var_os("FLATPAK_ID").is_none();
+        let can_choose = device.is_some()
+            && self.outgoing_transfer.is_none()
+            && self.incoming_transfer.is_none()
+            && !self.picking_transfer;
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(18.0))
+            .rounded(px(8.0))
+            .bg(C::panel())
+            .child(t("Send a file", 16.0, C::fg(), 600.0))
+            .child(t(
+                if !supported {
+                    "Use the native Linux build for Bluetooth file transfer. Flatpak is not supported.".to_owned()
+                } else if let Some(device) = device {
+                    format!("Paired recipient: {}. Pick one file up to 64 MB, then confirm Send.", device.name)
+                } else {
+                    "Power on Bluetooth and select a paired receiving device on the Devices page.".to_owned()
+                },
+                13.0,
+                C::muted(),
+                400.0,
+            ));
+        if let Some(status) = &self.transfer_status {
+            panel = panel.child(t(status.clone(), 13.0, C::fg(), 500.0));
+        }
+        let mut actions = div().flex().items_center().gap(px(8.0)).flex_wrap();
+        if self.outgoing_transfer.is_some() {
+            actions = actions.child(button(
+                "obex-cancel",
+                ButtonOptions::default(),
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(transfer) = this.outgoing_transfer.as_ref() {
+                        transfer.cancel();
+                        this.transfer_status = Some("Canceling transfer…".into());
+                        cx.notify();
+                    }
+                }),
+                t("Cancel transfer", 13.0, C::fg(), 500.0),
+            ));
+        } else if supported {
+            actions = actions.child(button(
+                "obex-choose",
+                ButtonOptions {
+                    disabled: !can_choose,
+                    ..Default::default()
+                },
+                cx.listener(|this, _: &ClickEvent, _, cx| this.choose_transfer_file(cx)),
+                t("Choose file", 13.0, C::fg(), 500.0),
+            ));
+            if let Some(prepared) = &self.prepared_transfer {
+                let is_current = device.is_some_and(|device| device.id == prepared.device_id);
+                panel = panel.child(t(prepared.label(), 13.0, C::muted(), 400.0));
+                actions = actions.child(button(
+                    "obex-send",
+                    ButtonOptions {
+                        primary: true,
+                        disabled: !can_choose || !is_current,
+                        ..Default::default()
+                    },
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.send_prepared_transfer(cx)),
+                    t("Send", 13.0, gpui::white(), 600.0),
+                ));
+            }
+        }
+        div()
+            .id("file-transfer-content")
+            .flex_grow()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .scrollbar_width(px(3.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(panel.child(actions))
+            .child(self.render_receive_file(can_choose, supported, cx))
+            .into_any_element()
+    }
+
+    fn render_receive_file(
+        &self,
+        can_choose: bool,
+        supported: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(10.0))
+            .p(px(18.0))
+            .rounded(px(8.0))
+            .bg(C::panel())
+            .child(t("Receive a file", 16.0, C::fg(), 600.0));
+        if !supported {
+            return panel.child(t(
+                "Use the native Linux build to receive files.",
+                13.0,
+                C::muted(),
+                400.0,
+            ));
+        }
+        if let Some(status) = &self.receive_status {
+            panel = panel.child(t(status.clone(), 13.0, C::fg(), 500.0));
+        } else {
+            panel = panel.child(t(
+                "Select a paired sender and choose a save folder. You must approve the incoming file.",
+                13.0, C::muted(), 400.0
+            ));
+        }
+        if let Some(destination) = &self.incoming_destination {
+            panel = panel.child(t(
+                format!("Save to: {}", destination.display()),
+                12.0,
+                C::muted(),
+                400.0,
+            ));
+        }
+        let mut actions = div().flex().items_center().gap(px(8.0)).flex_wrap();
+        if let Some((name, size)) = &self.receive_offer {
+            panel = panel.child(t(format!("{name} ({size} bytes)"), 13.0, C::fg(), 600.0));
+            actions = actions.child(button(
+                "obex-receive-approve",
+                ButtonOptions {
+                    primary: true,
+                    ..ButtonOptions::default()
+                },
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.accept_receive();
+                    cx.notify();
+                }),
+                t("Accept this file", 13.0, gpui::white(), 600.0),
+            ));
+        }
+        actions = if self.incoming_transfer.is_some() {
+            actions.child(button(
+                "obex-receive-stop",
+                ButtonOptions::default(),
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.cancel_receive();
+                    cx.notify();
+                }),
+                t(
+                    if self.receive_offer.is_some() {
+                        "Decline"
+                    } else {
+                        "Stop receiving"
+                    },
+                    13.0,
+                    C::fg(),
+                    500.0,
+                ),
+            ))
+        } else {
+            actions.child(button(
+                "obex-receive-folder",
+                ButtonOptions {
+                    disabled: !can_choose,
+                    ..ButtonOptions::default()
+                },
+                cx.listener(|this, _: &ClickEvent, _, cx| this.choose_receive_folder(cx)),
+                t("Choose folder and listen", 13.0, C::fg(), 500.0),
+            ))
+        };
+        panel.child(actions)
     }
 
     fn render_devices(&mut self, cx: &mut Context<Self>) -> AnyElement {
