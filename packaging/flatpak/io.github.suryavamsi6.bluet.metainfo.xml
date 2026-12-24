@@ -30,17 +30,17 @@
   <provides>
     <binary>bluet</binary>
   </provides>
-  <url type="homepage">https://github.com/suryavamsi6/bluet</url>
-  <url type="bugtracker">https://github.com/suryavamsi6/bluet/issues</url>
-  <url type="vcs-browser">https://github.com/suryavamsi6/bluet</url>
+  <url type="homepage">https://github.com/Cog-Works/bluet</url>
+  <url type="bugtracker">https://github.com/Cog-Works/bluet/issues</url>
+  <url type="vcs-browser">https://github.com/Cog-Works/bluet</url>
   <screenshots>
     <screenshot type="default">
       <caption>Devices, details and audio controls</caption>
-      <image>https://raw.githubusercontent.com/suryavamsi6/bluet/main/artifacts/bluet-native.png</image>
+      <image>https://raw.githubusercontent.com/Cog-Works/bluet/main/artifacts/bluet-native.png</image>
     </screenshot>
     <screenshot>
       <caption>Device options</caption>
-      <image>https://raw.githubusercontent.com/suryavamsi6/bluet/main/artifacts/bluet-device-options.png</image>
+      <image>https://raw.githubusercontent.com/Cog-Works/bluet/main/artifacts/bluet-device-options.png</image>
     </screenshot>
   </screenshots>
   <categories>
@@ -61,14 +61,20 @@
   </recommends>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.2" date="2026-12-24">
+      <url type="details">https://github.com/Cog-Works/bluet/releases/tag/v1.1.2</url>
+      <description>
+        <p>Bluet adds a blue signal wave, frosted device details, Geist typography and a Reduce motion setting. The device list uses less memory during discovery.</p>
+      </description>
+    </release>
     <release version="1.1.1" date="2026-11-15">
-      <url type="details">https://github.com/suryavamsi6/bluet/releases/tag/v1.1.1</url>
+      <url type="details">https://github.com/Cog-Works/bluet/releases/tag/v1.1.1</url>
       <description>
         <p>Prebuilt tarball and Flatpak bundle with each release, and a project license (MIT OR Apache-2.0).</p>
       </description>
     </release>
     <release version="1.1.0" date="2026-11-15">
-      <url type="details">https://github.com/suryavamsi6/bluet/releases/tag/v1.1.0</url>
+      <url type="details">https://github.com/Cog-Works/bluet/releases/tag/v1.1.0</url>
     </release>
   </releases>
 </component>

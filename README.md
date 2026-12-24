@@ -14,7 +14,7 @@ These screenshots show the native GPUI window running under Weston with simulate
 
 ## Install
 
-Starting after v1.1.0, every [release](https://github.com/suryavamsi6/bluet/releases)
+Starting after v1.1.0, every [release](https://github.com/Cog-Works/bluet/releases)
 ships a prebuilt tarball and a Flatpak bundle for x86_64. Either way, you need the
 system BlueZ `bluetoothd` service and a Vulkan driver.
 
@@ -24,9 +24,9 @@ The binary is built on Ubuntu 22.04, so it runs on any distro with glibc 2.35
 or newer.
 
 ```sh
-version=1.1.1   # the release you want
-curl -LO "https://github.com/suryavamsi6/bluet/releases/download/v${version}/bluet-${version}-x86_64-linux.tar.gz"
-curl -LO "https://github.com/suryavamsi6/bluet/releases/download/v${version}/bluet-${version}-x86_64-linux.tar.gz.sha256"
+version=1.1.2   # the release you want
+curl -LO "https://github.com/Cog-Works/bluet/releases/download/v${version}/bluet-${version}-x86_64-linux.tar.gz"
+curl -LO "https://github.com/Cog-Works/bluet/releases/download/v${version}/bluet-${version}-x86_64-linux.tar.gz.sha256"
 sha256sum -c "bluet-${version}-x86_64-linux.tar.gz.sha256"
 tar -xzf "bluet-${version}-x86_64-linux.tar.gz"
 cd "bluet-${version}-x86_64-linux"
@@ -44,8 +44,8 @@ Debian/Ubuntu/Fedora, `libpulse` on Arch).
 ### Flatpak bundle
 
 ```sh
-version=1.1.1   # the release you want
-curl -LO "https://github.com/suryavamsi6/bluet/releases/download/v${version}/bluet-x86_64.flatpak"
+version=1.1.2   # the release you want
+curl -LO "https://github.com/Cog-Works/bluet/releases/download/v${version}/bluet-x86_64.flatpak"
 flatpak install --user bluet-x86_64.flatpak
 flatpak run io.github.suryavamsi6.bluet
 ```
@@ -155,10 +155,10 @@ re-running the job just replaces the files.
 
 ```sh
 # bump Cargo.toml's version, commit, then tag that commit:
-git commit -am "Release 1.1.1"
+git commit -am "Release 1.1.2"
 git push origin main
-git tag v1.1.1
-git push origin v1.1.1
+git tag v1.1.2
+git push origin v1.1.2
 ```
 
 The AUR step needs three repository secrets: `AUR_SSH_PRIVATE_KEY`,
@@ -217,7 +217,7 @@ Choose **Settings → Reduce motion** to turn off animations for this session. S
 
 The current palette is in [src/theme.rs](src/theme.rs) and [design/tokens.json](design/tokens.json). The BlueT.pen exports in `design/` document the original interface.
 
-Geist Regular and SemiBold are static weights of the Geist variable font bundled with WCleaner. Geist and Geist Mono are licensed under the SIL Open Font License. The Lucide icons are under the ISC license. License texts for dependencies and assets are in `assets/licenses/`.
+Geist Regular and SemiBold are static weights of the Geist variable font bundled with WCleaner. Bluet bundles only the Regular weight of Geist Mono for codes and technical details. Geist and Geist Mono are licensed under the SIL Open Font License. The Lucide icons are under the ISC license. License texts for dependencies and assets are in `assets/licenses/`.
 
 ## License
 

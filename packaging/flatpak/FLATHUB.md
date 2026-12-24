@@ -14,8 +14,8 @@ Flathub checks for.
 
 ## Before submitting
 
-- The app id `io.github.suryavamsi6.bluet` is verified through the GitHub
-  account `suryavamsi6`, so no domain is needed. Keep the repository public.
+- Keep the existing app ID `io.github.suryavamsi6.bluet` for installed bundles.
+  Confirm Flathub ownership verification after the move to Cog-Works.
 - Use a release tag that contains this Flatpak packaging (v1.1.1 or later),
   and make sure its `<release>` entry exists in the metainfo.
 - Lint the manifest and the built repo with Flathub's linter:
@@ -55,7 +55,7 @@ Flathub checks for.
    ```yaml
        sources:
          - type: git
-           url: https://github.com/suryavamsi6/bluet.git
+           url: https://github.com/Cog-Works/bluet.git
            tag: v1.2.0
            commit: <full commit sha of v1.2.0>
          - cargo-sources.json
@@ -90,7 +90,7 @@ external data checker watches new tags:
 
 ```yaml
         - type: git
-          url: https://github.com/suryavamsi6/bluet.git
+          url: https://github.com/Cog-Works/bluet.git
           tag: v1.2.0
           commit: <sha>
           x-checker-data:

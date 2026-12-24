@@ -15,7 +15,7 @@ use crate::bluez::{
 };
 use crate::icons::Icon;
 use crate::input::{InputEvent, InputFont, InputKind, TextInput};
-use crate::model::{Device, DeviceFilter, DeviceKind, DeviceStatus, filter_devices};
+use crate::model::{Device, DeviceFilter, DeviceKind, DeviceStatus, matching_devices};
 use crate::obex::inbound::{self, IncomingTransfer, ReceiveRequest, ReceiveUpdate};
 use crate::obex::{self, OutgoingTransfer, SendRequest, TransferUpdate};
 use crate::theme::{C, GUTTER, INSPECTOR};
@@ -189,7 +189,7 @@ pub struct BluetApp {
     audio: AudioService,
     bt: BluetoothSnapshot,
     sound: AudioSnapshot,
-    previous: Option<BluetoothSnapshot>,
+    has_snapshot: bool,
     page: Page,
     reduce_motion: bool,
     selected: Option<String>,
@@ -275,7 +275,7 @@ impl BluetApp {
             audio,
             bt: BluetoothSnapshot::default(),
             sound: AudioSnapshot::default(),
-            previous: None,
+            has_snapshot: false,
             page: Page::Devices,
             reduce_motion: std::env::var("BLUET_REDUCE_MOTION").as_deref() == Ok("1"),
             selected: None,
@@ -332,8 +332,10 @@ impl BluetApp {
             while let Some(snapshot) = sound_events.recv().await {
                 if this
                     .update(cx, |this, cx| {
-                        this.sound = snapshot;
-                        cx.notify();
+                        if this.sound != snapshot {
+                            this.sound = snapshot;
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -427,10 +429,13 @@ impl BluetApp {
     }
 
     fn apply_bluetooth(&mut self, snapshot: BluetoothSnapshot, cx: &mut Context<Self>) {
+        // Keep the old state in place until the activity comparison is done.
+        let previous = &self.bt;
+        if self.has_snapshot && previous == &snapshot {
+            return;
+        }
         let mut new_activity = Vec::new();
-        if let Some(previous) = &self.previous
-            && !snapshot.loading
-        {
+        if self.has_snapshot && !snapshot.loading {
             for device in &snapshot.devices {
                 if let Some(before) = previous
                     .devices
@@ -497,7 +502,7 @@ impl BluetApp {
                 .or_else(|| snapshot.devices.first())
                 .map(|device| device.id.clone())
         };
-        self.previous = Some(snapshot.clone());
+        self.has_snapshot = true;
         self.bt = snapshot;
         if self.incoming_transfer.is_some() && !self.selected_is_receiving_peer() {
             self.cancel_receive();
@@ -1993,17 +1998,22 @@ impl BluetApp {
                 )),
             ));
         } else {
-            let visible = filter_devices(&self.bt.devices, self.filter, &self.query);
-            for status in [
-                DeviceStatus::Connected,
-                DeviceStatus::Saved,
-                DeviceStatus::Nearby,
+            let mut connected = Vec::new();
+            let mut saved = Vec::new();
+            let mut nearby = Vec::new();
+            for device in matching_devices(&self.bt.devices, self.filter, &self.query) {
+                match device.status {
+                    DeviceStatus::Connected => connected.push(device),
+                    DeviceStatus::Saved => saved.push(device),
+                    DeviceStatus::Nearby => nearby.push(device),
+                }
+            }
+            let empty = connected.is_empty() && saved.is_empty() && nearby.is_empty();
+            for (status, group) in [
+                (DeviceStatus::Connected, connected),
+                (DeviceStatus::Saved, saved),
+                (DeviceStatus::Nearby, nearby),
             ] {
-                let group: Vec<_> = visible
-                    .iter()
-                    .filter(|device| device.status == status)
-                    .cloned()
-                    .collect();
                 if group.is_empty() {
                     continue;
                 }
@@ -2043,12 +2053,12 @@ impl BluetApp {
                             },
                         ),
                 );
-                for device in &group {
+                for device in group {
                     group_element = group_element.child(self.render_device_row(device, cx));
                 }
                 list = list.child(group_element);
             }
-            if visible.is_empty() {
+            if empty {
                 let clear = if !self.query.is_empty() || self.filter != DeviceFilter::All {
                     Some(button(
                         "clear-filters",
@@ -3152,6 +3162,7 @@ impl Render for BluetApp {
 
         let mut root = div()
             .id("bluet-app")
+            .font_family("Geist")
             .relative()
             .flex()
             .size_full()
@@ -3367,22 +3378,10 @@ impl BluetApp {
     }
 
     fn render_pair_dialog(&mut self, cx: &mut Context<Self>) -> Div {
-        let nearby: Vec<Device> = self
-            .bt
-            .devices
-            .iter()
-            .filter(|device| {
-                !device.paired
-                    && filter_devices(
-                        std::slice::from_ref(device),
-                        DeviceFilter::All,
-                        &self.pair_query,
-                    )
-                    .len()
-                        == 1
-            })
-            .cloned()
-            .collect();
+        let nearby: Vec<_> =
+            matching_devices(&self.bt.devices, DeviceFilter::All, &self.pair_query)
+                .filter(|device| !device.paired)
+                .collect();
         let failure = self.error.clone().or_else(|| self.bt.error.clone());
         let visible = self.visible();
         let adapter_name = self
