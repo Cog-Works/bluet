@@ -104,12 +104,12 @@ pub fn filter_devices(devices: &[Device], filter: DeviceFilter, query: &str) -> 
 // Borrow the live snapshot during rendering. In particular, a discovery
 // animation should not copy all the strings in each device on every frame.
 pub(crate) fn matching_devices<'a>(
-    devices: &'a [Device],
+    devices: impl IntoIterator<Item = &'a Device>,
     filter: DeviceFilter,
     query: &str,
 ) -> impl Iterator<Item = &'a Device> {
     let term = query.trim().to_lowercase();
-    devices.iter().filter(move |device| {
+    devices.into_iter().filter(move |device| {
         let status_matches = match filter {
             DeviceFilter::All => true,
             DeviceFilter::Connected => device.status == DeviceStatus::Connected,
@@ -125,7 +125,16 @@ pub(crate) fn matching_devices<'a>(
                     device.address.as_str(),
                 ]
                 .iter()
-                .any(|value| value.to_lowercase().contains(&term)))
+                .any(|value| {
+                    if value.is_ascii() {
+                        value
+                            .as_bytes()
+                            .windows(term.len())
+                            .any(|part| part.eq_ignore_ascii_case(term.as_bytes()))
+                    } else {
+                        value.to_lowercase().contains(&term)
+                    }
+                }))
     })
 }
 
@@ -143,7 +152,7 @@ mod tests {
             status,
             battery: None,
             address: address.into(),
-            paired: true,
+            paired: status != DeviceStatus::Nearby,
             trusted: true,
             rssi: None,
             adapter_id: "/adapter".into(),
@@ -162,6 +171,12 @@ mod tests {
         assert!(std::ptr::eq(results.next().unwrap(), &devices[0]));
         assert!(std::ptr::eq(results.next().unwrap(), &devices[2]));
         assert!(results.next().is_none());
+        let unpaired = devices.iter().filter(|device| !device.paired);
+        assert_eq!(matching_devices(unpaired, DeviceFilter::All, "").count(), 2);
+        assert_eq!(
+            matching_devices(&devices, DeviceFilter::All, "  ").count(),
+            3
+        );
     }
 
     #[test]

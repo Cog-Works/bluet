@@ -3378,10 +3378,9 @@ impl BluetApp {
     }
 
     fn render_pair_dialog(&mut self, cx: &mut Context<Self>) -> Div {
+        let unpaired = self.bt.devices.iter().filter(|device| !device.paired);
         let nearby: Vec<_> =
-            matching_devices(&self.bt.devices, DeviceFilter::All, &self.pair_query)
-                .filter(|device| !device.paired)
-                .collect();
+            matching_devices(unpaired, DeviceFilter::All, &self.pair_query).collect();
         let failure = self.error.clone().or_else(|| self.bt.error.clone());
         let visible = self.visible();
         let adapter_name = self
