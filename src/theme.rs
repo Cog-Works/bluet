@@ -1,94 +1,107 @@
-use gpui::{Hsla, rgb};
+use gpui::{Background, Hsla, linear_color_stop, linear_gradient, rgb};
+
+pub(crate) const GUTTER: f32 = 36.0;
+pub(crate) const INSPECTOR: f32 = 348.0;
 
 pub struct C;
 
 impl C {
     pub fn bg() -> Hsla {
-        rgb(0x111317).into()
+        rgb(0x101115).into()
     }
-    pub fn main_tint() -> Hsla {
-        rgb(0x121820).into()
+    /// Cool top-edge reflection over a dark translucent base. Keep text
+    /// legible even on bright desktops without compositor blur.
+    pub fn glass() -> Background {
+        linear_gradient(
+            155.0,
+            linear_color_stop(Hsla::from(rgb(0x20293a)).opacity(0.89), 0.),
+            linear_color_stop(Hsla::from(rgb(0x13151e)).opacity(0.94), 1.),
+        )
+    }
+    // Overlays sit above other text, so they need a denser tint.
+    pub fn overlay() -> Background {
+        linear_gradient(
+            155.0,
+            linear_color_stop(Hsla::from(rgb(0x222c40)).opacity(0.97), 0.),
+            linear_color_stop(Hsla::from(rgb(0x171921)).opacity(0.99), 1.),
+        )
+    }
+    pub fn frost() -> Background {
+        linear_gradient(
+            160.0,
+            linear_color_stop(Hsla::from(rgb(0x2e4165)).opacity(0.42), 0.),
+            linear_color_stop(Hsla::from(rgb(0x171921)).opacity(0.94), 0.64),
+        )
+    }
+    pub fn rim() -> Hsla {
+        let ice: Hsla = rgb(0xb1cfff).into();
+        ice.opacity(0.22)
     }
     pub fn sidebar() -> Hsla {
-        rgb(0x16181D).into()
+        rgb(0x17181e).into()
     }
     pub fn panel() -> Hsla {
-        rgb(0x181B21).into()
-    }
-    pub fn inspector_tint() -> Hsla {
-        rgb(0x1B222D).into()
-    }
-    pub fn dialog_tint() -> Hsla {
-        rgb(0x1B2533).into()
+        rgb(0x1b1c23).into()
     }
     pub fn raised() -> Hsla {
-        rgb(0x22262E).into()
+        rgb(0x24262e).into()
     }
     pub fn raised_hover() -> Hsla {
-        rgb(0x2B303A).into()
+        rgb(0x272930).into()
     }
     pub fn border() -> Hsla {
-        rgb(0x2B3039).into()
+        rgb(0x303139).into()
     }
     pub fn fg() -> Hsla {
-        rgb(0xF0F2F6).into()
+        rgb(0xf4f4f7).into()
     }
     pub fn muted() -> Hsla {
-        rgb(0x969EAE).into()
+        rgb(0xb6b7c2).into()
     }
     pub fn subtle() -> Hsla {
-        rgb(0x7D8798).into()
+        rgb(0x9496a5).into()
     }
     pub fn accent() -> Hsla {
-        rgb(0x5B92F5).into()
-    }
-    pub fn primary() -> Hsla {
-        rgb(0x3370DA).into()
+        rgb(0x8ab7ff).into()
     }
     pub fn primary_hover() -> Hsla {
-        rgb(0x3C7CE9).into()
+        rgb(0xa1c7ff).into()
     }
     pub fn selection() -> Hsla {
-        rgb(0x1C2C45).into()
+        rgb(0x253447).into()
     }
     pub fn selection_hover() -> Hsla {
-        rgb(0x233755).into()
+        rgb(0x2e4058).into()
     }
     pub fn green() -> Hsla {
-        rgb(0x75D9A3).into()
+        rgb(0x76d7b6).into()
     }
     pub fn green_bg() -> Hsla {
-        rgb(0x193328).into()
+        rgb(0x1c342e).into()
     }
     pub fn red() -> Hsla {
-        rgb(0xF29399).into()
+        rgb(0xff8b86).into()
     }
     pub fn error_bg() -> Hsla {
-        rgb(0x321E26).into()
+        rgb(0x3d252b).into()
     }
     pub fn error_border() -> Hsla {
-        rgb(0x6D3B43).into()
+        rgb(0x774044).into()
     }
     pub fn forget_bg() -> Hsla {
-        rgb(0x823F4C).into()
-    }
-    pub fn row_hover() -> Hsla {
-        rgb(0x191E26).into()
-    }
-    pub fn halo_bg() -> Hsla {
-        rgb(0x1C2D46).into()
-    }
-    pub fn halo_border() -> Hsla {
-        rgb(0x20314B).into()
-    }
-    pub fn halo_inner() -> Hsla {
-        rgb(0x2A4672).into()
-    }
-    pub fn meter_fill() -> Hsla {
-        rgb(0x315D49).into()
+        rgb(0x933d44).into()
     }
     pub fn toggle_off() -> Hsla {
-        rgb(0x3C424D).into()
+        rgb(0x43454f).into()
+    }
+    pub fn blue() -> Hsla {
+        rgb(0x809df8).into()
+    }
+    pub fn lavender() -> Hsla {
+        rgb(0xb8a4ff).into()
+    }
+    pub fn cyan() -> Hsla {
+        rgb(0x73d5ff).into()
     }
     pub fn dialog_backdrop() -> Hsla {
         let color: Hsla = rgb(0x06080D).into();
