@@ -64,7 +64,7 @@ pub enum InputEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputFont {
-    Inter,
+    Sans,
     Mono,
 }
 
@@ -528,7 +528,7 @@ impl Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), C::muted().opacity(0.62))
+            (input.placeholder.clone(), C::subtle())
         } else {
             (content, input.color)
         };
@@ -644,7 +644,7 @@ impl Element for TextElement {
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let family = match self.font {
-            InputFont::Inter => "Inter",
+            InputFont::Sans => "Geist",
             InputFont::Mono => "Geist Mono",
         };
         div()

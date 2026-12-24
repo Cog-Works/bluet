@@ -9,7 +9,8 @@ use bluet::app::BluetApp;
 use bluet::icons::BluetAssets;
 use bluet::input;
 
-const INTER: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
+const GEIST: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
+const GEIST_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Geist-SemiBold.ttf");
 const MONO: &[u8] = include_bytes!("../assets/fonts/GeistMono.ttf");
 
 fn main() {
@@ -17,7 +18,11 @@ fn main() {
         .with_assets(BluetAssets)
         .run(|cx: &mut App| {
             cx.text_system()
-                .add_fonts(vec![Cow::Borrowed(INTER), Cow::Borrowed(MONO)])
+                .add_fonts(vec![
+                    Cow::Borrowed(GEIST),
+                    Cow::Borrowed(GEIST_SEMIBOLD),
+                    Cow::Borrowed(MONO),
+                ])
                 .expect("bundled fonts");
             cx.bind_keys(input::key_bindings());
 
@@ -37,7 +42,7 @@ fn main() {
                             traffic_light_position: None,
                         }),
                         window_decorations: Some(WindowDecorations::Client),
-                        window_background: WindowBackgroundAppearance::Opaque,
+                        window_background: WindowBackgroundAppearance::Blurred,
                         app_id: Some(app_id),
                         ..Default::default()
                     },

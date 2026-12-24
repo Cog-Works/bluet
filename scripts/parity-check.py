@@ -2,8 +2,8 @@
 """Compare a Bluet screenshot against the reference capture.
 
 The reference frame in `artifacts/bluet-native.png` was captured at 1440x1000
-from the same app on the same fixture, but window placement leaves a small
-constant offset in a live capture made through the desktop-control agent.
+with simulated devices. Use the same device state on both sides, or supply
+a matching local reference. A compositor can leave a small constant offset.
 This reports the raw difference, the difference after compensating that
 offset, and a per-region breakdown so a layout regression is visible instead
 of being averaged away by the large flat background areas.
@@ -21,15 +21,15 @@ import numpy as np
 from PIL import Image
 
 REGIONS = {
-    "titlebar": (0, 44, 0, 1440),
-    "sidebar": (44, 1000, 0, 215),
-    "main-header": (44, 140, 215, 1096),
-    "filters": (140, 200, 215, 1096),
-    "device-list": (200, 700, 215, 1096),
-    "inspector-top": (44, 300, 1096, 1440),
-    "inspector-audio": (300, 560, 1096, 1440),
-    "inspector-rest": (560, 980, 1096, 1440),
-    "footer": (900, 1000, 215, 1096),
+    "sidebar": (0, 1000, 0, 236),
+    "titlebar": (0, 64, 236, 1440),
+    "main-header": (64, 180, 236, 1056),
+    "filters": (180, 245, 236, 1056),
+    "device-list": (245, 900, 236, 1056),
+    "inspector-top": (64, 428, 1056, 1440),
+    "inspector-audio": (428, 616, 1056, 1440),
+    "inspector-rest": (616, 1000, 1056, 1440),
+    "footer": (900, 1000, 236, 1056),
 }
 
 

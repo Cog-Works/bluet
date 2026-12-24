@@ -5,25 +5,32 @@ use chrono::{DateTime, Local};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, CursorStyle, Div, Entity, FocusHandle, Focusable,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point, Render, SharedString, Window, WindowControlArea, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px, relative, size,
+    PathPromptOptions, Pixels, Point, Render, SharedString, Window, WindowControlArea, div, point,
+    prelude::*, px, relative, size,
 };
 
 use crate::audio::{AudioService, AudioSnapshot, short_profile_label};
 use crate::bluez::{
     BluetoothCommand, BluetoothService, BluetoothSnapshot, PromptKind, PromptReply,
 };
-use crate::dither::DitherVariant;
 use crate::icons::Icon;
 use crate::input::{InputEvent, InputFont, InputKind, TextInput};
 use crate::model::{Device, DeviceFilter, DeviceKind, DeviceStatus, filter_devices};
 use crate::obex::inbound::{self, IncomingTransfer, ReceiveRequest, ReceiveUpdate};
 use crate::obex::{self, OutgoingTransfer, SendRequest, TransferUpdate};
-use crate::theme::C;
+use crate::theme::{C, GUTTER, INSPECTOR};
 use crate::widgets::{
-    ButtonOptions, button, dither_layer, dither_meter, divider, empty_state, icon, icon_button,
-    info_row, m, preference, radar, search_field, shadow, t, text_button, toggle,
+    ButtonOptions, battery_gauge, button, divider, empty_state, icon, icon_button, info_row, m,
+    preference, radar, search_field, shadow, t, text_button, toggle,
 };
+
+const TITLEBAR: f32 = 64.0;
+const SIDEBAR: f32 = 236.0;
+const INSET: f32 = 20.0;
+const INSPECTOR_CONTENT: f32 = INSPECTOR - 2.0 * (INSET + 1.0);
+const MUTE_ICON: f32 = 16.0;
+const VOLUME_GAP: f32 = 10.0;
+const TRACK: f32 = INSPECTOR_CONTENT - MUTE_ICON - VOLUME_GAP;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -45,8 +52,8 @@ impl Page {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::Devices => "Manage your connections and discover nearby devices.",
-            Self::FileTransfers => "Bluetooth file transfers.",
+            Self::Devices => "Manage connections and find nearby devices.",
+            Self::FileTransfers => "Send and receive files with paired devices.",
             Self::Activity => "Bluetooth changes observed during this session.",
             Self::Settings => "Manage your system Bluetooth adapter.",
         }
@@ -126,6 +133,33 @@ fn kind_icon(kind: DeviceKind) -> Icon {
     }
 }
 
+fn device_tile(kind: DeviceKind, size: f32) -> Div {
+    let color = match kind {
+        DeviceKind::Headphones | DeviceKind::Speaker => C::accent(),
+        DeviceKind::Mouse | DeviceKind::Gamepad => C::lavender(),
+        DeviceKind::Keyboard | DeviceKind::Phone => C::blue(),
+        DeviceKind::Device => C::cyan(),
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(size))
+        .rounded(px(size / 4.0))
+        .bg(color.opacity(0.14))
+        .child(icon(kind_icon(kind), size / 2.0, color))
+}
+
+fn transfer_heading(symbol: Icon, label: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(icon(symbol, 18.0, C::accent()))
+        .child(t(label, 18.0, C::fg(), 600.0))
+}
+
 fn status_label(device: &Device) -> &'static str {
     if device.status == DeviceStatus::Connected {
         "Connected"
@@ -157,6 +191,7 @@ pub struct BluetApp {
     sound: AudioSnapshot,
     previous: Option<BluetoothSnapshot>,
     page: Page,
+    reduce_motion: bool,
     selected: Option<String>,
     filter: DeviceFilter,
     query: String,
@@ -205,7 +240,7 @@ impl BluetApp {
             TextInput::new(
                 cx,
                 "Search devices…",
-                InputFont::Inter,
+                InputFont::Sans,
                 13.0,
                 30.0,
                 InputKind::Query,
@@ -216,7 +251,7 @@ impl BluetApp {
             TextInput::new(
                 cx,
                 "Search devices…",
-                InputFont::Inter,
+                InputFont::Sans,
                 13.0,
                 30.0,
                 InputKind::PairQuery,
@@ -242,6 +277,7 @@ impl BluetApp {
             sound: AudioSnapshot::default(),
             previous: None,
             page: Page::Devices,
+            reduce_motion: std::env::var("BLUET_REDUCE_MOTION").as_deref() == Ok("1"),
             selected: None,
             filter: DeviceFilter::All,
             query: String::new(),
@@ -818,13 +854,26 @@ impl BluetApp {
         cx.notify();
     }
 
+    fn device_search_visible(&self) -> bool {
+        self.page == Page::Devices && self.dialog.is_none() && self.bt.prompt.is_none()
+    }
+
     fn on_root_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key == "escape" {
+        if self.device_search_visible()
+            && event.keystroke.modifiers.control
+            && event.keystroke.key == "k"
+        {
+            self.menu = false;
+            self.dropdown = None;
+            window.focus(&self.search.read(cx).focus_handle(cx));
+            cx.stop_propagation();
+            cx.notify();
+        } else if event.keystroke.key == "escape" {
             if self.bt.prompt.is_some() {
                 self.reject_prompt(cx);
             } else {
@@ -893,8 +942,14 @@ impl BluetApp {
             return;
         }
         let (left, width) = match kind {
-            DropdownKind::AudioProfile { .. } => (self.window_width - 316.0, 292.0),
-            DropdownKind::Adapter => (276.0, (self.window_width - 672.0).max(240.0)),
+            DropdownKind::AudioProfile { .. } => (
+                self.window_width - GUTTER - INSET - 1.0 - INSPECTOR_CONTENT,
+                INSPECTOR_CONTENT,
+            ),
+            DropdownKind::Adapter => {
+                let left = SIDEBAR + GUTTER + 25.0;
+                (left, self.window_width - left - GUTTER - 25.0)
+            }
         };
         let top = (f32::from(position.y) + 25.0).max(48.0);
         self.dropdown = Some(Dropdown {
@@ -945,9 +1000,8 @@ impl BluetApp {
         if audio_device.and_then(|device| device.sink_name).is_none() {
             return;
         }
-        let left = self.window_width - 290.0;
-        let width = 266.0;
-        let value = (((f32::from(position.x) - left) / width) * 100.0)
+        let left = self.window_width - GUTTER - INSET - 1.0 - TRACK;
+        let value = (((f32::from(position.x) - left) / TRACK) * 100.0)
             .round()
             .clamp(0.0, 100.0) as i32;
         self.draft_volume = Some((device.address, value));
@@ -1332,32 +1386,61 @@ fn same_dropdown(left: &DropdownKind, right: &DropdownKind) -> bool {
 // Rendering
 
 impl BluetApp {
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let searching = self.search.read(cx).focus_handle(cx).is_focused(window);
         div()
             .flex()
             .items_center()
-            .justify_between()
-            .h(px(44.0))
-            .px(px(16.0))
+            .h(px(TITLEBAR))
+            .pl(px(GUTTER))
+            .pr(px(12.0))
             .flex_shrink_0()
-            .bg(C::sidebar())
             .border_b_1()
-            .border_color(C::border())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(icon(Icon::Bluetooth, 15.0, C::accent()))
-                    .child(t("Bluet", 12.0, C::muted(), 600.0)),
-            )
+            .bg(C::glass())
+            .border_color(C::rim())
             .child(
                 div()
                     .id("titlebar-drag")
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
                     .flex_grow()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(icon(self.page.icon(), 17.0, C::muted()))
+                    .child(t("Bluetooth", 14.0, C::muted(), 400.0))
+                    .child(icon(Icon::ChevronRight, 14.0, C::subtle()))
+                    .child(t(self.page.id(), 14.0, C::fg(), 600.0)),
             )
+            .when(self.device_search_visible(), |bar| {
+                bar.child(
+                    div()
+                        .id("device-search")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.focus(&this.search.read(cx).focus_handle(cx));
+                            }),
+                        )
+                        .child(
+                            search_field(self.search.clone(), Some(328.0))
+                                .when(searching, |field| field.border_color(C::accent()))
+                                .child(
+                                    t(
+                                        "Ctrl K",
+                                        12.0,
+                                        if searching { C::bg() } else { C::muted() },
+                                        500.0,
+                                    )
+                                    .bg(if searching { C::accent() } else { C::raised() })
+                                    .rounded(px(5.0))
+                                    .px(px(7.0))
+                                    .py(px(4.0)),
+                                ),
+                        ),
+                )
+            })
+            .child(div().mx(px(20.0)).h(px(20.0)).w(px(1.0)).bg(C::border()))
             .child(
                 div()
                     .flex()
@@ -1386,14 +1469,41 @@ impl BluetApp {
             )
     }
 
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> Div {
-        let adapter = self.adapter().cloned();
-        let power = adapter
-            .as_ref()
-            .map(|adapter| adapter.powered)
-            .unwrap_or(false);
-        let can_control = self.can_control();
-        let busy = self.busy();
+    fn nav_item(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.page == page;
+        let color = if active { C::accent() } else { C::muted() };
+        let count = match page {
+            Page::Devices if self.power() => Some(self.bt.devices.len()),
+            Page::Activity => Some(self.activity.len()),
+            _ => None,
+        };
+        button(
+            page.test_id(),
+            ButtonOptions {
+                transparent: !active,
+                border: Some(false),
+                padding_x: Some(12.0),
+                background: Some(C::selection()),
+                hover_background: active.then(C::selection_hover),
+                ..ButtonOptions::default()
+            },
+            cx.listener(move |this, _: &ClickEvent, _, cx| this.select_page(page, cx)),
+            div()
+                .flex()
+                .w_full()
+                .items_center()
+                .gap(px(12.0))
+                .child(icon(page.icon(), 18.0, color))
+                .child(t(page.id(), 14.0, color, if active { 600.0 } else { 400.0 }).flex_grow())
+                .when_some(count, |row, count| {
+                    row.child(t(count.to_string(), 12.0, color, 400.0))
+                }),
+        )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let adapter = self.adapter();
+        let power = self.power();
         let service_text = if self.bt.loading {
             "Connecting to service…"
         } else if !self.bt.available {
@@ -1406,105 +1516,68 @@ impl BluetApp {
             "Bluetooth off"
         };
 
-        let mut nav = div().flex().flex_col().gap(px(6.0));
-        for page in [Page::Devices, Page::FileTransfers, Page::Activity] {
-            let active = self.page == page;
-            nav = nav.child(button(
-                page.test_id(),
-                ButtonOptions {
-                    transparent: false,
-                    border: Some(false),
-                    height: Some(38.0),
-                    padding_x: Some(12.0),
-                    gap: Some(10.0),
-                    justify_start: true,
-                    background: Some(if active {
-                        C::selection()
-                    } else {
-                        gpui::transparent_black()
-                    }),
-                    ..ButtonOptions::default()
-                },
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.select_page(page, cx);
-                }),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(icon(
-                        page.icon(),
-                        18.0,
-                        if active { C::accent() } else { C::muted() },
-                    ))
-                    .child(t(
-                        page.id(),
-                        13.0,
-                        if active { C::fg() } else { C::muted() },
-                        500.0,
-                    )),
-            ));
-        }
-
         div()
-            .relative()
             .flex()
             .flex_col()
-            .w(px(220.0))
+            .w(px(SIDEBAR))
             .flex_shrink_0()
-            .pt(px(28.0))
-            .px(px(18.0))
+            .px(px(14.0))
             .pb(px(20.0))
-            .gap(px(28.0))
-            .bg(C::sidebar())
+            .gap(px(4.0))
+            .bg(C::glass())
             .border_r_1()
-            .border_color(C::border())
-            .child(dither_layer(DitherVariant::Ambient, 0.7, 0.75, 0.0))
+            .border_color(C::rim())
             .child(
                 div()
+                    .id("brand")
+                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
+                    .h(px(80.0))
+                    .px(px(12.0))
                     .gap(px(12.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .w(px(36.0))
-                            .h(px(40.0))
-                            .rounded(px(9.0))
-                            .bg(C::primary())
-                            .child(icon(Icon::Bluetooth, 24.0, gpui::white())),
+                            .size(px(36.0))
+                            .rounded(px(10.0))
+                            .bg(C::accent())
+                            .child(icon(Icon::Bluetooth, 26.0, C::bg())),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(t("Bluet", 21.0, C::fg(), 600.0))
-                            .child(t("Bluetooth manager", 10.0, C::muted(), 400.0)),
-                    ),
+                    .child(t("Bluet", 24.0, C::fg(), 600.0)),
             )
+            .child(
+                t("BLUETOOTH", 11.0, C::subtle(), 600.0)
+                    .ml(px(12.0))
+                    .my(px(6.0)),
+            )
+            .child(self.nav_item(Page::Devices, cx))
+            .child(self.nav_item(Page::FileTransfers, cx))
+            .child(self.nav_item(Page::Activity, cx))
+            .child(div().flex_grow())
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .p(px(14.0))
-                    .gap(px(10.0))
+                    .mb(px(12.0))
+                    .gap(px(8.0))
                     .bg(C::panel())
                     .border_1()
                     .border_color(C::border())
-                    .rounded(px(8.0))
+                    .rounded(px(12.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(t("Bluetooth", 13.0, C::fg(), 500.0))
+                            .child(t("Bluetooth", 14.0, C::fg(), 600.0))
                             .child(toggle(
                                 "bluetooth-power",
                                 power,
-                                !can_control || busy,
+                                !self.can_control() || self.busy(),
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.change_power(cx)),
                             )),
                     )
@@ -1513,93 +1586,58 @@ impl BluetApp {
                             .id("service-status")
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(5.0)).h(px(5.0)).rounded(px(3.0)).bg(if power {
+                            .gap(px(8.0))
+                            .child(div().size(px(6.0)).rounded_full().bg(if power {
                                 C::green()
                             } else {
                                 C::subtle()
                             }))
-                            .child(t(service_text, 10.0, C::muted(), 400.0)),
+                            .child(t(service_text, 12.0, C::muted(), 400.0)),
                     ),
             )
-            .child(nav)
-            .child(div().flex_grow())
+            .child(self.nav_item(Page::Settings, cx))
+            .child(divider().my(px(12.0)))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .border_t_1()
-                    .border_color(C::border())
-                    .pt(px(16.0))
-                    .pb(px(16.0))
-                    .px(px(4.0))
+                    .items_center()
                     .gap(px(12.0))
-                    .child(m("THIS COMPUTER", 9.0, C::subtle()))
+                    .px(px(12.0))
+                    .child(icon(Icon::Laptop, 20.0, C::muted()))
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(icon(Icon::Laptop, 20.0, C::muted()))
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(4.0))
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(t(
-                                        adapter
-                                            .as_ref()
-                                            .map(|adapter| adapter.name.clone())
-                                            .unwrap_or_else(|| "No Bluetooth adapter".into()),
-                                        12.0,
-                                        C::fg(),
-                                        500.0,
-                                    ))
-                                    .child(t(
-                                        adapter
-                                            .as_ref()
-                                            .map(|adapter| {
-                                                let id = adapter
-                                                    .id
-                                                    .rsplit('/')
-                                                    .next()
-                                                    .unwrap_or_default();
-                                                format!("{id} · {}", adapter.address)
-                                            })
-                                            .unwrap_or_else(|| "BlueZ system service".into()),
-                                        10.0,
-                                        C::muted(),
-                                        400.0,
-                                    )),
+                                t(
+                                    adapter
+                                        .map(|a| a.name.clone())
+                                        .unwrap_or_else(|| "No Bluetooth adapter".into()),
+                                    13.0,
+                                    C::fg(),
+                                    600.0,
+                                )
+                                .truncate(),
+                            )
+                            .child(
+                                t(
+                                    adapter
+                                        .map(|a| {
+                                            let id = a.id.rsplit('/').next().unwrap_or_default();
+                                            format!("{id} · {}", a.address)
+                                        })
+                                        .unwrap_or_else(|| "BlueZ system service".into()),
+                                    11.0,
+                                    C::muted(),
+                                    400.0,
+                                )
+                                .truncate(),
                             ),
                     ),
             )
-            .child(button(
-                "nav-settings",
-                ButtonOptions {
-                    transparent: false,
-                    border: Some(false),
-                    height: Some(38.0),
-                    padding_x: Some(12.0),
-                    gap: Some(10.0),
-                    justify_start: true,
-                    background: Some(if self.page == Page::Settings {
-                        C::selection()
-                    } else {
-                        gpui::transparent_black()
-                    }),
-                    ..ButtonOptions::default()
-                },
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.select_page(Page::Settings, cx);
-                }),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(icon(Icon::Settings2, 18.0, C::muted()))
-                    .child(t("Settings", 13.0, C::muted(), 500.0)),
-            ))
     }
 
     fn render_main(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1608,15 +1646,10 @@ impl BluetApp {
             .flex_col()
             .flex_grow()
             .min_w(px(0.0))
-            .pt(px(30.0))
-            .px(px(32.0))
+            .pt(px(GUTTER))
+            .px(px(GUTTER))
             .pb(px(24.0))
-            .gap(px(22.0))
-            .bg(linear_gradient(
-                120.0,
-                linear_color_stop(C::bg(), 0.0),
-                linear_color_stop(C::main_tint(), 1.0),
-            ))
+            .gap(px(24.0))
             .child(
                 div()
                     .flex()
@@ -1629,8 +1662,8 @@ impl BluetApp {
                             .flex_col()
                             .gap(px(8.0))
                             .flex_grow()
-                            .child(t(self.page.title(), 28.0, C::fg(), 600.0))
-                            .child(t(self.page.subtitle(), 12.0, C::muted(), 400.0)),
+                            .child(t(self.page.title(), 32.0, C::fg(), 600.0))
+                            .child(t(self.page.subtitle(), 14.0, C::muted(), 400.0)),
                     )
                     .when(self.page == Page::Devices, |element| {
                         let disabled = !self.can_control() || !self.power() || self.busy();
@@ -1643,15 +1676,12 @@ impl BluetApp {
                                 ..ButtonOptions::default()
                             },
                             cx.listener(|this, _: &ClickEvent, _, cx| this.open_pair(None, cx)),
-                            {
-                                let mut content = div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(icon(Icon::Plus, 16.0, gpui::white()));
-                                content = content.child(t("Add device", 13.0, C::fg(), 600.0));
-                                content
-                            },
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon(Icon::Plus, 16.0, C::bg()))
+                                .child(t("Add device", 14.0, C::bg(), 600.0)),
                         ))
                     }),
             );
@@ -1671,7 +1701,7 @@ impl BluetApp {
                 .flex_shrink_0()
                 .child(
                     div()
-                        .font_family("Inter")
+                        .font_family("Geist")
                         .text_size(px(12.0))
                         .line_height(px(18.0))
                         .text_color(C::red())
@@ -1688,7 +1718,7 @@ impl BluetApp {
                         this.error = None;
                         cx.notify();
                     }),
-                    t("Dismiss", 11.0, C::fg(), 500.0),
+                    t("Dismiss", 13.0, C::fg(), 500.0),
                 )));
             }
             main = main.child(banner);
@@ -1703,7 +1733,7 @@ impl BluetApp {
                     .gap(px(8.0))
                     .flex_shrink_0()
                     .child(icon(Icon::Radar, 14.0, C::accent()))
-                    .child(t(format!("{pending}…"), 11.0, C::accent(), 400.0)),
+                    .child(t(format!("{pending}…"), 13.0, C::accent(), 400.0)),
             );
         }
 
@@ -1726,11 +1756,14 @@ impl BluetApp {
         let mut panel = div()
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap(px(14.0))
-            .p(px(18.0))
-            .rounded(px(8.0))
+            .p(px(20.0))
+            .border_1()
+            .border_color(C::border())
+            .rounded(px(14.0))
             .bg(C::panel())
-            .child(t("Send a file", 16.0, C::fg(), 600.0))
+            .child(transfer_heading(Icon::File, "Send a file"))
             .child(t(
                 if !supported {
                     "Use the native Linux build for Bluetooth file transfer. Flatpak is not supported.".to_owned()
@@ -1781,7 +1814,7 @@ impl BluetApp {
                         ..Default::default()
                     },
                     cx.listener(|this, _: &ClickEvent, _, cx| this.send_prepared_transfer(cx)),
-                    t("Send", 13.0, gpui::white(), 600.0),
+                    t("Send", 13.0, C::bg(), 600.0),
                 ));
             }
         }
@@ -1810,10 +1843,12 @@ impl BluetApp {
             .flex_col()
             .flex_shrink_0()
             .gap(px(10.0))
-            .p(px(18.0))
-            .rounded(px(8.0))
+            .p(px(20.0))
+            .border_1()
+            .border_color(C::border())
+            .rounded(px(14.0))
             .bg(C::panel())
-            .child(t("Receive a file", 16.0, C::fg(), 600.0));
+            .child(transfer_heading(Icon::Folder, "Receive a file"));
         if !supported {
             return panel.child(t(
                 "Use the native Linux build to receive files.",
@@ -1851,7 +1886,7 @@ impl BluetApp {
                     this.accept_receive();
                     cx.notify();
                 }),
-                t("Accept this file", 13.0, gpui::white(), 600.0),
+                t("Accept this file", 13.0, C::bg(), 600.0),
             ));
         }
         actions = if self.incoming_transfer.is_some() {
@@ -1954,7 +1989,7 @@ impl BluetApp {
                         ..ButtonOptions::default()
                     },
                     cx.listener(|this, _: &ClickEvent, _, cx| this.change_power(cx)),
-                    t("Turn on Bluetooth", 13.0, C::fg(), 600.0),
+                    t("Turn on Bluetooth", 14.0, C::bg(), 600.0),
                 )),
             ));
         } else {
@@ -1977,14 +2012,22 @@ impl BluetApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .mb(px(12.0))
+                        .pb(px(14.0))
+                        .border_b_1()
+                        .border_color(C::border())
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(9.0))
-                                .child(t(status.title(), 12.0, C::fg(), 500.0))
-                                .child(m(group.len().to_string(), 10.0, C::muted())),
+                                .child(t(status.title(), 20.0, C::fg(), 600.0))
+                                .child(
+                                    t(group.len().to_string(), 12.0, C::muted(), 500.0)
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(C::raised()),
+                                ),
                         )
                         .when(
                             status == DeviceStatus::Nearby
@@ -1992,7 +2035,12 @@ impl BluetApp {
                                     .adapter()
                                     .map(|adapter| adapter.discovering)
                                     .unwrap_or(false),
-                            |element| element.child(radar("Scanning nearby…")),
+                            |element| {
+                                element.child(radar(
+                                    "Scanning nearby…",
+                                    self.reduce_motion || self.dialog.is_some(),
+                                ))
+                            },
                         ),
                 );
                 for device in &group {
@@ -2036,7 +2084,6 @@ impl BluetApp {
 
         let visible = self.visible();
         let can_control = self.can_control();
-        let busy = self.busy();
         let adapter_name = self
             .adapter()
             .map(|adapter| adapter.name.clone())
@@ -2048,92 +2095,86 @@ impl BluetApp {
             .min_h(px(0.0))
             .gap(px(22.0))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(20.0))
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .p(px(3.0))
-                            .rounded(px(7.0))
-                            .bg(C::bg())
-                            .children(DeviceFilter::ALL.into_iter().map(|filter| {
-                                let active = self.filter == filter;
-                                button(
-                                    SharedString::from(format!("filter-{}", filter.key())),
-                                    ButtonOptions {
-                                        transparent: false,
-                                        border: Some(false),
-                                        height: Some(31.0),
-                                        padding_x: Some(12.0),
-                                        background: Some(if active {
-                                            C::raised()
-                                        } else {
-                                            gpui::transparent_black()
-                                        }),
-                                        ..ButtonOptions::default()
-                                    },
-                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.filter = filter;
-                                        cx.notify();
+                div().flex().flex_shrink_0().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .p(px(3.0))
+                        .rounded(px(10.0))
+                        .bg(C::sidebar())
+                        .children(DeviceFilter::ALL.into_iter().map(|filter| {
+                            let active = self.filter == filter;
+                            button(
+                                SharedString::from(format!("filter-{}", filter.key())),
+                                ButtonOptions {
+                                    transparent: false,
+                                    border: Some(false),
+                                    height: Some(32.0),
+                                    padding_x: Some(12.0),
+                                    background: Some(if active {
+                                        C::border()
+                                    } else {
+                                        gpui::transparent_black()
                                     }),
-                                    t(
-                                        filter.title(),
-                                        12.0,
-                                        if active { C::fg() } else { C::muted() },
-                                        400.0,
-                                    ),
-                                )
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("device-search")
-                            .child(search_field(self.search.clone(), Some(250.0))),
-                    ),
+                                    ..ButtonOptions::default()
+                                },
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.filter = filter;
+                                    cx.notify();
+                                }),
+                                t(
+                                    filter.title(),
+                                    13.0,
+                                    if active { C::fg() } else { C::muted() },
+                                    400.0,
+                                ),
+                            )
+                        })),
+                ),
             )
             .child(list)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .border_t_1()
+                    .border_1()
+                    .rounded(px(14.0))
+                    .bg(C::panel())
                     .border_color(C::border())
-                    .pt(px(16.0))
+                    .p(px(16.0))
                     .justify_between()
                     .flex_shrink_0()
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .min_w(px(0.0))
+                            .mr(px(12.0))
                             .gap(px(7.0))
                             .child(icon(
                                 if visible { Icon::Eye } else { Icon::EyeOff },
-                                13.0,
+                                16.0,
                                 C::muted(),
                             ))
-                            .child(t(
-                                if visible {
-                                    format!("Visible as {adapter_name}")
-                                } else {
-                                    "Hidden from nearby devices".to_string()
-                                },
-                                11.0,
-                                C::muted(),
-                                400.0,
-                            )),
+                            .child(
+                                t(
+                                    if visible {
+                                        format!("Visible as {adapter_name}")
+                                    } else {
+                                        "Hidden from nearby devices".to_string()
+                                    },
+                                    13.0,
+                                    C::muted(),
+                                    400.0,
+                                )
+                                .truncate(),
+                            ),
                     )
                     .child(button(
                         "discoverable",
                         ButtonOptions {
-                            transparent: true,
-                            border: Some(false),
-                            height: Some(16.0),
-                            padding_x: Some(0.0),
+                            small: true,
                             disabled: !can_control || !power || busy,
                             ..ButtonOptions::default()
                         },
@@ -2144,9 +2185,9 @@ impl BluetApp {
                             } else {
                                 "Make discoverable"
                             },
-                            11.0,
-                            C::accent(),
-                            400.0,
+                            13.0,
+                            C::fg(),
+                            600.0,
                         ),
                     )),
             );
@@ -2160,7 +2201,7 @@ impl BluetApp {
         let hover_background = if selected {
             C::selection_hover()
         } else {
-            C::row_hover()
+            C::panel()
         };
         let row_element_id = SharedString::from(format!("device-{}", device.id));
         let row_selected_id = device.id.clone();
@@ -2170,12 +2211,12 @@ impl BluetApp {
             .flex()
             .items_center()
             .gap(px(14.0))
-            .h(px(if connected { 72.0 } else { 68.0 }))
+            .h(px(76.0))
             .flex_shrink_0()
             .px(px(16.0))
-            .rounded(px(if selected { 7.0 } else { 0.0 }))
+            .rounded(px(if selected { 8.0 } else { 0.0 }))
             .border_b_1()
-            .border_color(if selected { C::primary() } else { C::border() })
+            .border_color(if selected { C::accent() } else { C::border() })
             .bg(if selected {
                 C::selection()
             } else {
@@ -2183,16 +2224,14 @@ impl BluetApp {
             })
             .cursor(CursorStyle::PointingHand)
             .hover(move |style| style.bg(hover_background))
-            .when(selected, |element| element.border_1())
-            .when(selected, |element| {
-                element.child(dither_layer(DitherVariant::Selection, 0.9, 1.0, 7.0))
-            });
+            .when(selected, |element| element.border_1());
 
         // The select area and the row's action buttons are siblings, so a click on
         // the options button does not also select the row and close its menu.
         row = row.child(
             div()
                 .id(SharedString::from(format!("device-select-{}", device.id)))
+                .min_w(px(0.0))
                 .flex()
                 .items_center()
                 .gap(px(14.0))
@@ -2217,22 +2256,7 @@ impl BluetApp {
                         }
                     })
                 })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(42.0))
-                        .h(px(42.0))
-                        .rounded(px(8.0))
-                        .flex_shrink_0()
-                        .bg(C::raised())
-                        .child(icon(
-                            kind_icon(device.kind),
-                            22.0,
-                            if selected { C::accent() } else { C::muted() },
-                        )),
-                )
+                .child(device_tile(device.kind, 42.0))
                 .child(
                     div()
                         .flex()
@@ -2240,13 +2264,16 @@ impl BluetApp {
                         .gap(px(6.0))
                         .flex_grow()
                         .min_w(px(0.0))
-                        .child(t(device.name.clone(), 13.0, C::fg(), 500.0))
-                        .child(t(
-                            format!("{} · {}", device.kind.title(), status_label(device)),
-                            11.0,
-                            C::muted(),
-                            400.0,
-                        )),
+                        .child(t(device.name.clone(), 15.0, C::fg(), 600.0).truncate())
+                        .child(
+                            t(
+                                format!("{} · {}", device.kind.title(), status_label(device)),
+                                13.0,
+                                C::muted(),
+                                400.0,
+                            )
+                            .truncate(),
+                        ),
                 ),
         );
 
@@ -2258,7 +2285,7 @@ impl BluetApp {
                         .items_center()
                         .gap(px(6.0))
                         .child(icon(Icon::BatteryMedium, 17.0, C::green()))
-                        .child(m(format!("{battery}%"), 11.0, C::muted())),
+                        .child(t(format!("{battery}%"), 14.0, C::fg(), 600.0)),
                 );
             }
             let menu_id = SharedString::from(format!("device-options-{}", device.id));
@@ -2300,7 +2327,7 @@ impl BluetApp {
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.open_pair(Some(pair_id.clone()), cx);
                 }),
-                t("Pair", 11.0, C::accent(), 400.0),
+                t("Pair", 13.0, C::accent(), 400.0),
             ));
         } else {
             let connect_id = device.id.clone();
@@ -2329,7 +2356,7 @@ impl BluetApp {
                         );
                     })
                 },
-                t("Connect", 11.0, C::fg(), 400.0),
+                t("Connect", 13.0, C::fg(), 400.0),
             ));
         }
         row.into_any_element()
@@ -2385,7 +2412,7 @@ impl BluetApp {
                                 .child(t(entry.message.clone(), 13.0, C::fg(), 400.0))
                                 .child(t(
                                     format!("{time} · {adapter_name}"),
-                                    11.0,
+                                    13.0,
                                     C::muted(),
                                     400.0,
                                 )),
@@ -2416,7 +2443,7 @@ impl BluetApp {
             .flex_col()
             .gap(px(24.0))
             .p(px(24.0))
-            .rounded(px(8.0))
+            .rounded(px(14.0))
             .border_1()
             .border_color(C::border())
             .bg(C::panel())
@@ -2447,7 +2474,7 @@ impl BluetApp {
                         if event.keystroke.key == "enter" || event.keystroke.key == "space" {
                             this.open_dropdown(
                                 DropdownKind::Adapter,
-                                point(px(276.0), px(400.0)),
+                                point(px(SIDEBAR + GUTTER + 25.0), px(212.0)),
                                 cx,
                             );
                         }
@@ -2472,7 +2499,7 @@ impl BluetApp {
                     .map(|adapter| adapter.name.clone())
                     .unwrap_or_else(|| "Unavailable".into()),
                 C::fg(),
-                11.0,
+                13.0,
             ))
             .child(info_row(
                 "Adapter",
@@ -2481,7 +2508,7 @@ impl BluetApp {
                     .and_then(|adapter| adapter.id.rsplit('/').next().map(str::to_string))
                     .unwrap_or_else(|| "Unavailable".into()),
                 C::fg(),
-                11.0,
+                13.0,
             ))
             .child(info_row(
                 "Address",
@@ -2491,7 +2518,7 @@ impl BluetApp {
                     .filter(|address| !address.is_empty())
                     .unwrap_or_else(|| "Unavailable".into()),
                 C::fg(),
-                11.0,
+                13.0,
             ))
             .child(info_row(
                 "Service",
@@ -2501,7 +2528,7 @@ impl BluetApp {
                     "Unavailable"
                 },
                 C::fg(),
-                11.0,
+                13.0,
             ))
             .child(divider())
             .child(preference(
@@ -2519,60 +2546,70 @@ impl BluetApp {
                 !can_control || !power || busy,
                 "settings-discoverable",
                 cx.listener(|this, _: &ClickEvent, _, cx| this.change_visible(cx)),
-            ))
-            .child(t(
-                "Connected to the Bluetooth service installed on this computer.",
-                11.0,
-                C::muted(),
-                400.0,
             ));
-        card.into_any_element()
+        div()
+            .id("settings-content")
+            .flex()
+            .flex_col()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .gap(px(16.))
+            .child(card.flex_shrink_0())
+            .child(
+                div()
+                    .p(px(24.))
+                    .bg(C::panel())
+                    .border_1()
+                    .border_color(C::border())
+                    .rounded(px(14.))
+                    .flex_shrink_0()
+                    .child(preference(
+                        "Reduce motion",
+                        "Pause animations for this session.",
+                        self.reduce_motion,
+                        false,
+                        "reduce-motion",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.reduce_motion = !this.reduce_motion;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .into_any_element()
     }
 
-    fn render_inspector(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let device = self.selected_device().cloned();
-        let connected = device
+    fn render_inspector(&self, device: &Device, cx: &mut Context<Self>) -> AnyElement {
+        let connected = device.status == DeviceStatus::Connected;
+        let audio_device = self.sound.devices.get(&device.address.to_ascii_uppercase());
+        let volume = self
+            .draft_volume
             .as_ref()
-            .map(|device| device.status == DeviceStatus::Connected)
-            .unwrap_or(false);
-        let audio_device = device
-            .as_ref()
-            .and_then(|device| self.sound.devices.get(&device.address.to_ascii_uppercase()))
-            .cloned();
-        let draft_volume = self.draft_volume.clone();
-        let volume = draft_volume
-            .as_ref()
-            .filter(|(address, _)| {
-                device
-                    .as_ref()
-                    .is_some_and(|device| device.address == *address)
-            })
+            .filter(|(address, _)| device.address == *address)
             .map(|(_, value)| *value)
-            .or_else(|| audio_device.as_ref().map(|device| device.volume))
+            .or_else(|| audio_device.map(|device| device.volume))
             .unwrap_or(0);
         let can_control = self.can_control();
         let power = self.power();
         let busy = self.busy();
 
-        let mut inspector = div()
+        let inspector = div()
             .relative()
             .flex()
             .flex_col()
-            .w(px(340.0))
+            .w(px(INSPECTOR))
             .flex_shrink_0()
-            .p(px(24.0))
-            .gap(px(22.0))
-            .border_l_1()
-            .border_color(C::border())
-            .bg(linear_gradient(
-                120.0,
-                linear_color_stop(C::panel(), 0.0),
-                linear_color_stop(C::inspector_tint(), 1.0),
-            ))
+            .mt(px(GUTTER))
+            .mr(px(GUTTER))
+            .mb(px(24.0))
+            .p(px(INSET))
+            .gap(px(12.0))
+            .border_1()
+            .rounded(px(16.0))
+            .border_color(C::rim())
+            .bg(C::frost())
+            .shadow(shadow(10., 28., 0.18))
             .id("inspector")
             .overflow_y_scroll()
-            .scrollbar_width(px(3.0))
-            .child(dither_layer(DitherVariant::Ambient, 1.0, 0.8, 0.0))
             .child(
                 div()
                     .flex()
@@ -2580,97 +2617,78 @@ impl BluetApp {
                     .justify_between()
                     .h(px(28.0))
                     .flex_shrink_0()
-                    .child(t("Device details", 12.0, C::muted(), 400.0))
-                    .when(device.is_some(), |element| {
-                        element.child(
-                            div()
-                                .id("device-options")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded(px(6.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .tab_stop(true)
-                                .hover(|style| style.bg(C::raised_hover()))
-                                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                                    this.open_menu(event.position(), cx);
-                                }))
-                                .on_key_down({
-                                    let fallback = point(px(self.window_width - 44.0), px(83.0));
-                                    cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                                        if event.keystroke.key == "enter"
-                                            || event.keystroke.key == "space"
-                                        {
-                                            this.open_menu(fallback, cx);
-                                        }
-                                    })
+                    .child(t("Device details", 18.0, C::fg(), 600.0))
+                    .child(
+                        div()
+                            .id("device-options")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(6.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .tab_stop(true)
+                            .hover(|style| style.bg(C::raised_hover()))
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                this.open_menu(event.position(), cx);
+                            }))
+                            .on_key_down({
+                                let fallback = point(
+                                    px(self.window_width - GUTTER - INSET - 14.0),
+                                    px(TITLEBAR + GUTTER + INSET + 14.0),
+                                );
+                                cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                    if event.keystroke.key == "enter"
+                                        || event.keystroke.key == "space"
+                                    {
+                                        this.open_menu(fallback, cx);
+                                    }
                                 })
-                                .child(icon(Icon::Ellipsis, 16.0, C::muted())),
-                        )
-                    }),
+                            })
+                            .child(icon(Icon::Ellipsis, 16.0, C::muted())),
+                    ),
             );
-
-        let Some(device) = device else {
-            inspector = inspector.child(empty_state(
-                Icon::Bluetooth,
-                "No device selected",
-                "Select a device to see its details.",
-                None,
-            ));
-            return inspector.into_any_element();
-        };
 
         let mut content = div()
             .flex()
             .flex_col()
-            .gap(px(22.0))
+            .gap(px(16.0))
             .flex_shrink_0()
-            .min_h(px((self.window_height - 142.0).max(0.0)))
+            .flex_grow()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap(px(10.0))
-                    .pt(px(4.0))
                     .flex_shrink_0()
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(88.0))
-                            .h(px(88.0))
-                            .rounded(px(44.0))
-                            .bg(C::halo_bg())
-                            .border_7()
-                            .border_color(C::halo_border())
-                            .child(dither_layer(DitherVariant::Halo, 1.0, 1.0, 44.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(68.0))
-                                    .h(px(68.0))
-                                    .rounded(px(34.0))
-                                    .border_3()
-                                    .border_color(C::halo_inner())
-                                    .child(icon(kind_icon(device.kind), 38.0, C::accent())),
-                            ),
-                    )
+                    .child(match device.battery {
+                        Some(percent) => battery_gauge(
+                            kind_icon(device.kind),
+                            percent,
+                            &device.id,
+                            self.reduce_motion,
+                        ),
+                        None => device_tile(device.kind, 80.0),
+                    })
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap(px(6.0))
-                            .pt(px(6.0))
-                            .child(t(device.name.clone(), 22.0, C::fg(), 600.0))
-                            .child(t(device.description.clone(), 11.0, C::muted(), 400.0)),
+                            .gap(px(4.0))
+                            .w_full()
+                            .child(
+                                t(device.name.clone(), 22.0, C::fg(), 600.0)
+                                    .max_w_full()
+                                    .truncate(),
+                            )
+                            .child(
+                                t(device.description.clone(), 13.0, C::muted(), 400.0)
+                                    .max_w_full()
+                                    .truncate(),
+                            ),
                     )
                     .child(
                         div()
@@ -2700,54 +2718,15 @@ impl BluetApp {
                                 } else {
                                     "Not paired"
                                 },
-                                11.0,
+                                13.0,
                                 if connected { C::green() } else { C::muted() },
                                 400.0,
                             )),
                     ),
             );
 
-        if let Some(battery) = device.battery {
-            content = content.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .pb(px(2.0))
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .child(icon(Icon::BatteryMedium, 15.0, C::green()))
-                                    .child(t("Battery", 11.0, C::muted(), 400.0)),
-                            )
-                            .child(t(format!("{battery}%"), 12.0, C::fg(), 500.0)),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .h(px(5.0))
-                            .bg(C::raised())
-                            .rounded(px(3.0))
-                            .child(
-                                div()
-                                    .h(px(5.0))
-                                    .w(relative(battery as f32 / 100.0))
-                                    .rounded(px(3.0))
-                                    .bg(C::meter_fill()),
-                            )
-                            .child(dither_meter(battery as f32 / 100.0, 3.0)),
-                    ),
-            );
-        } else {
-            content = content.child(info_row("Battery", "Not reported", C::fg(), 11.0));
+        if device.battery.is_none() {
+            content = content.child(info_row("Battery", "Not reported", C::muted(), 13.0));
         }
         content = content.child(divider());
 
@@ -2768,10 +2747,10 @@ impl BluetApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(t("Audio", 13.0, C::fg(), 500.0))
-                    .child(m(codec, 8.0, C::muted())),
+                    .child(t("Audio", 16.0, C::fg(), 600.0))
+                    .child(m(codec, 13.0, C::muted())),
             );
-            if let Some(audio) = audio_device.clone() {
+            if let Some(audio) = audio_device {
                 let profile_label = short_profile_label(
                     audio
                         .profiles
@@ -2783,7 +2762,10 @@ impl BluetApp {
                 );
                 let address = device.address.clone();
                 let address_for_key = address.clone();
-                let fallback = point(px(self.window_width - 316.0), px(400.0));
+                let fallback = point(
+                    px(self.window_width - GUTTER - INSPECTOR + INSET),
+                    px(500.0),
+                );
                 let disable_profile = busy || audio.profiles.is_empty();
                 let profile_trigger = div()
                     .id("audio-profile")
@@ -2823,7 +2805,7 @@ impl BluetApp {
                             }))
                     })
                     .child(
-                        t(profile_label, 12.0, C::fg(), 400.0)
+                        t(profile_label, 13.0, C::fg(), 400.0)
                             .flex_grow()
                             .min_w(px(0.0))
                             .overflow_hidden()
@@ -2835,7 +2817,7 @@ impl BluetApp {
                 let muted = audio.muted;
                 let displayed = if muted { 0 } else { volume };
                 let percentage = displayed.clamp(0, 100) as f32;
-                let thumb_left = (266.0 - 10.0) * percentage / 100.0;
+                let thumb_left = (TRACK - 10.0) * percentage / 100.0;
                 let mute_icon = if muted { Icon::VolumeX } else { Icon::Volume2 };
                 let mute_address = device.address.clone();
                 let slider_volume = volume;
@@ -2845,7 +2827,7 @@ impl BluetApp {
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
-                            .child(t("Output profile", 11.0, C::muted(), 400.0))
+                            .child(t("Output profile", 13.0, C::muted(), 400.0))
                             .child(profile_trigger),
                     )
                     .child(
@@ -2861,13 +2843,13 @@ impl BluetApp {
                                     "Unavailable".into()
                                 },
                                 C::fg(),
-                                11.0,
+                                13.0,
                             ))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
+                                    .gap(px(VOLUME_GAP))
                                     .h(px(16.0))
                                     .child(button(
                                         "audio-mute",
@@ -2897,7 +2879,7 @@ impl BluetApp {
                                                 );
                                             })
                                         },
-                                        icon(mute_icon, 15.0, C::muted()),
+                                        icon(mute_icon, MUTE_ICON, C::muted()),
                                     ))
                                     .child(
                                         div()
@@ -2954,7 +2936,7 @@ impl BluetApp {
                                                         div()
                                                             .h(px(4.0))
                                                             .w(relative(percentage / 100.0))
-                                                            .bg(C::primary())
+                                                            .bg(C::accent())
                                                             .rounded(px(3.0)),
                                                     ),
                                             )
@@ -2980,8 +2962,8 @@ impl BluetApp {
                 });
                 audio_section = audio_section.child(
                     div()
-                        .font_family("Inter")
-                        .text_size(px(11.0))
+                        .font_family("Geist")
+                        .text_size(px(13.0))
                         .line_height(px(17.0))
                         .text_color(C::muted())
                         .child(message),
@@ -2997,7 +2979,7 @@ impl BluetApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(20.0))
+                    .gap(px(14.0))
                     .flex_shrink_0()
                     .child(preference(
                         "Trusted device",
@@ -3019,7 +3001,7 @@ impl BluetApp {
                         "Paired",
                         if device.paired { "Yes" } else { "No" },
                         C::fg(),
-                        11.0,
+                        13.0,
                     )),
             )
             .child(divider())
@@ -3040,7 +3022,7 @@ impl BluetApp {
                         } else {
                             C::muted()
                         },
-                        10.0,
+                        13.0,
                     ))
                     .child(info_row(
                         "Connected for",
@@ -3056,18 +3038,18 @@ impl BluetApp {
                             "—".into()
                         },
                         C::fg(),
-                        10.0,
+                        13.0,
                     ))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(t("Device address", 10.0, C::muted(), 400.0))
-                            .child(m(device.address.clone(), 10.0, C::fg())),
+                            .child(t("Device address", 13.0, C::muted(), 400.0))
+                            .child(m(device.address.clone(), 12.0, C::fg())),
                     ),
             )
-            .child(div().flex_grow().min_h(px(20.0)));
+            .child(div().flex_grow());
 
         let connection_label = if connected {
             "Disconnect"
@@ -3084,7 +3066,7 @@ impl BluetApp {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(14.0))
+                .gap(px(8.0))
                 .items_center()
                 .flex_shrink_0()
                 .child(button(
@@ -3113,7 +3095,7 @@ impl BluetApp {
                             );
                         }
                     }),
-                    t(connection_label, 13.0, C::fg(), 500.0),
+                    t(connection_label, 14.0, C::fg(), 600.0),
                 ))
                 .when(forget, |element| {
                     element.child(button(
@@ -3121,7 +3103,7 @@ impl BluetApp {
                         ButtonOptions {
                             transparent: true,
                             border: Some(false),
-                            height: Some(14.0),
+                            height: Some(24.0),
                             padding_x: Some(0.0),
                             disabled: busy,
                             ..ButtonOptions::default()
@@ -3130,7 +3112,7 @@ impl BluetApp {
                             this.dialog = Some(Dialog::Forget);
                             cx.notify();
                         }),
-                        t("Forget device", 11.0, C::red(), 400.0),
+                        t("Forget device", 13.0, C::red(), 400.0),
                     ))
                 }),
         );
@@ -3158,33 +3140,50 @@ impl Render for BluetApp {
             });
         }
 
-        let titlebar = self.render_titlebar(cx);
+        let titlebar = self.render_titlebar(window, cx);
         let sidebar = self.render_sidebar(cx);
         let main = self.render_main(cx);
-        let inspector = self.render_inspector(cx);
+        let inspector = match self.page {
+            Page::Devices | Page::FileTransfers => self
+                .selected_device()
+                .map(|device| self.render_inspector(device, cx)),
+            Page::Activity | Page::Settings => None,
+        };
 
         let mut root = div()
             .id("bluet-app")
             .relative()
             .flex()
-            .flex_col()
             .size_full()
-            .bg(C::bg())
             .overflow_hidden()
             .text_color(C::fg())
             .track_focus(&self.root_focus)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_root_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::commit_volume))
             .on_key_down(cx.listener(Self::on_root_key_down))
-            .child(titlebar)
+            .child(sidebar)
             .child(
                 div()
                     .flex()
-                    .flex_grow()
-                    .min_h(px(0.0))
-                    .child(sidebar)
-                    .child(main)
-                    .child(inspector),
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(titlebar)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .relative()
+                            .bg(C::bg().opacity(0.97))
+                            .child(crate::sunrise::header(
+                                self.page.id(),
+                                self.reduce_motion,
+                                inspector.is_some(),
+                            ))
+                            .child(main)
+                            .children(inspector),
+                    ),
             );
 
         if self.menu && self.selected_device().is_some() {
@@ -3239,9 +3238,9 @@ impl BluetApp {
             .w(px(200.0))
             .p(px(6.0))
             .rounded(px(7.0))
-            .bg(C::raised())
+            .bg(C::overlay())
             .border_1()
-            .border_color(C::border())
+            .border_color(C::rim())
             .shadow(shadow(8.0, 24.0, 0.38));
         let label = if connected {
             "Disconnect"
@@ -3309,7 +3308,7 @@ impl BluetApp {
             .items_center()
             .absolute()
             .bottom(px(24.0))
-            .left(px(252.0))
+            .left(px(SIDEBAR + GUTTER))
             .p(px(14.0))
             .gap(px(10.0))
             .border_1()
@@ -3325,7 +3324,7 @@ impl BluetApp {
         div()
             .id("dialog-backdrop")
             .absolute()
-            .top(px(44.0))
+            .top(px(TITLEBAR))
             .left(px(0.0))
             .right(px(0.0))
             .bottom(px(0.0))
@@ -3345,7 +3344,7 @@ impl BluetApp {
         div()
             .id("dialog-backdrop")
             .absolute()
-            .top(px(44.0))
+            .top(px(TITLEBAR))
             .left(px(0.0))
             .right(px(0.0))
             .bottom(px(0.0))
@@ -3362,7 +3361,7 @@ impl BluetApp {
     }
 
     fn in_modal_card(&self, position: Point<Pixels>) -> bool {
-        let center_y = 44.0 + (self.window_height - 44.0) / 2.0;
+        let center_y = TITLEBAR + (self.window_height - TITLEBAR) / 2.0;
         (f32::from(position.x) - self.window_width / 2.0).abs() <= 240.0
             && (f32::from(position.y) - center_y).abs() <= 330.0
     }
@@ -3400,6 +3399,7 @@ impl BluetApp {
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .min_h(px(100.0))
             .max_h(px(300.0))
             .id("pair-device-list")
             .overflow_y_scroll()
@@ -3410,12 +3410,15 @@ impl BluetApp {
                     .items_center()
                     .justify_between()
                     .pb(px(4.0))
-                    .child(m(
-                        format!("NEARBY DEVICES · {}", nearby.len()),
-                        10.0,
-                        C::muted(),
+                    .child(t(
+                        format!("Nearby devices ({})", nearby.len()),
+                        16.0,
+                        C::fg(),
+                        600.0,
                     ))
-                    .when(discovering, |element| element.child(radar("Scanning…")))
+                    .when(discovering, |element| {
+                        element.child(radar("Scanning…", self.reduce_motion))
+                    })
                     .when(!discovering, |element| {
                         element.child(t("Discovery stopped", 11.0, C::muted(), 400.0))
                     }),
@@ -3435,7 +3438,7 @@ impl BluetApp {
                     .gap(px(14.0))
                     .rounded(px(7.0))
                     .border_1()
-                    .border_color(if selected { C::primary() } else { C::border() })
+                    .border_color(if selected { C::accent() } else { C::border() })
                     .bg(if selected { C::selection() } else { C::panel() })
                     .cursor(CursorStyle::PointingHand)
                     .tab_stop(true)
@@ -3452,29 +3455,18 @@ impl BluetApp {
                             }
                         })
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(42.0))
-                            .h(px(42.0))
-                            .rounded(px(8.0))
-                            .bg(C::raised())
-                            .child(icon(
-                                kind_icon(device.kind),
-                                22.0,
-                                if selected { C::accent() } else { C::muted() },
-                            )),
-                    )
+                    .child(device_tile(device.kind, 42.0))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
-                            .flex_grow()
-                            .child(t(device.name.clone(), 13.0, C::fg(), 500.0))
-                            .child(t(device.description.clone(), 11.0, C::muted(), 400.0)),
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(t(device.name.clone(), 15.0, C::fg(), 600.0).truncate())
+                            .child(
+                                t(device.description.clone(), 13.0, C::muted(), 400.0).truncate(),
+                            ),
                     )
                     .child(icon(
                         if selected {
@@ -3517,7 +3509,7 @@ impl BluetApp {
         });
         div()
             .absolute()
-            .top(px(44.0))
+            .top(px(TITLEBAR))
             .left(px(0.0))
             .right(px(0.0))
             .bottom(px(0.0))
@@ -3527,28 +3519,20 @@ impl BluetApp {
             .child(
                 div()
                     .id("pair-dialog")
+                    .max_h(px(self.window_height - TITLEBAR - 32.0))
+                    .overflow_y_scroll()
                     .relative()
                     .flex()
                     .flex_col()
                     .w(px(480.0))
-                    .p(px(28.0))
-                    .gap(px(24.0))
-                    .rounded(px(12.0))
+                    .p(px(24.0))
+                    .gap(px(20.0))
+                    .rounded(px(16.0))
                     .border_1()
-                    .border_color(C::border())
-                    .bg(linear_gradient(
-                        120.0,
-                        linear_color_stop(C::panel(), 0.0),
-                        linear_color_stop(C::dialog_tint(), 1.0),
-                    ))
+                    .border_color(C::rim())
+                    .bg(C::overlay())
                     .shadow(shadow(16.0, 56.0, 0.25))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(dither_layer(
-                        DitherVariant::Ambient,
-                        1.0,
-                        0.9,
-                        12.0,
-                    ))
                     .child(
                         div()
                             .flex()
@@ -3584,10 +3568,11 @@ impl BluetApp {
                             .child(icon(Icon::Info, 15.0, C::muted()))
                             .child(
                                 div()
-                                    .flex_grow()
-                                    .font_family("Inter")
-                                    .text_size(px(11.0))
-                                    .line_height(px(16.5))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .font_family("Geist")
+                                    .text_size(px(13.0))
+                                    .line_height(px(18.0))
                                     .text_color(C::muted())
                                     .child(format!(
                                         "Your computer is {}. Discovery does not change your visibility setting.",
@@ -3602,7 +3587,7 @@ impl BluetApp {
                     .when(failure.is_some(), |element| {
                         element.child(
                             div()
-                                .font_family("Inter")
+                                .font_family("Geist")
                                 .text_size(px(12.0))
                                 .line_height(px(18.0))
                                 .text_color(C::red())
@@ -3649,8 +3634,8 @@ impl BluetApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(icon(Icon::Link, 15.0, gpui::white()))
-                                    .child(t("Pair device", 13.0, C::fg(), 600.0)),
+                                    .child(icon(Icon::Link, 15.0, C::bg()))
+                                    .child(t("Pair device", 14.0, C::bg(), 600.0)),
                             )),
                     ),
             )
@@ -3667,7 +3652,7 @@ impl BluetApp {
         let disabled = busy || device.is_none();
         div()
             .absolute()
-            .top(px(44.0))
+            .top(px(TITLEBAR))
             .left(px(0.0))
             .right(px(0.0))
             .bottom(px(0.0))
@@ -3681,24 +3666,14 @@ impl BluetApp {
                     .flex()
                     .flex_col()
                     .w(px(480.0))
-                    .p(px(28.0))
-                    .gap(px(24.0))
-                    .rounded(px(12.0))
+                    .p(px(24.0))
+                    .gap(px(20.0))
+                    .rounded(px(16.0))
                     .border_1()
-                    .border_color(C::border())
-                    .bg(linear_gradient(
-                        120.0,
-                        linear_color_stop(C::panel(), 0.0),
-                        linear_color_stop(C::dialog_tint(), 1.0),
-                    ))
+                    .border_color(C::rim())
+                    .bg(C::overlay())
                     .shadow(shadow(16.0, 56.0, 0.25))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(dither_layer(
-                        DitherVariant::Ambient,
-                        1.0,
-                        0.9,
-                        12.0,
-                    ))
                     .child(
                         div()
                             .flex()
@@ -3753,7 +3728,7 @@ impl BluetApp {
                     .when(failure.is_some(), |element| {
                         element.child(
                             div()
-                                .font_family("Inter")
+                                .font_family("Geist")
                                 .text_size(px(12.0))
                                 .line_height(px(18.0))
                                 .text_color(C::red())
@@ -3786,7 +3761,7 @@ impl BluetApp {
         };
         div()
             .absolute()
-            .top(px(44.0))
+            .top(px(TITLEBAR))
             .left(px(0.0))
             .right(px(0.0))
             .bottom(px(0.0))
@@ -3804,10 +3779,9 @@ impl BluetApp {
                     .gap(px(22.0))
                     .rounded(px(12.0))
                     .border_1()
-                    .border_color(C::primary())
+                    .border_color(C::accent())
                     .bg(C::panel())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(dither_layer(DitherVariant::Ambient, 1.0, 0.9, 12.0))
                     .child(t("Bluetooth pairing request", 21.0, C::fg(), 600.0))
                     .child(t(prompt.message.clone(), 13.0, C::muted(), 400.0))
                     .when(prompt.passkey.is_some(), |element| {
@@ -3830,7 +3804,7 @@ impl BluetApp {
                     .when(failure.is_some(), |element| {
                         element.child(
                             div()
-                                .font_family("Inter")
+                                .font_family("Geist")
                                 .text_size(px(12.0))
                                 .line_height(px(18.0))
                                 .text_color(C::red())
@@ -3874,7 +3848,7 @@ impl BluetApp {
                                     cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.accept_prompt(cx);
                                     }),
-                                    t(button_label, 13.0, C::fg(), 600.0),
+                                    t(button_label, 14.0, C::bg(), 600.0),
                                 ))
                             }),
                     ),
@@ -3899,9 +3873,9 @@ impl BluetApp {
             .p(px(4.0))
             .gap(px(4.0))
             .rounded(px(6.0))
-            .bg(C::raised())
+            .bg(C::overlay())
             .border_1()
-            .border_color(C::border())
+            .border_color(C::rim())
             .shadow(shadow(8.0, 24.0, 0.38));
         match &dropdown.kind {
             DropdownKind::AudioProfile { address } => {

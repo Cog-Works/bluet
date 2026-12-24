@@ -1,8 +1,8 @@
 # Bluet
 
-![Bluet main window: device list, connected headphones with battery, audio profile and volume in the details pane](docs/screenshots/main-window.png)
+![Bluet’s device list with a blue signal wave behind the frosted details panel showing headphone battery, audio profile and volume](docs/screenshots/main-window.png)
 
-Bluet is a native Bluetooth manager written in **Rust with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)** and built from the **BlueT.pen** design. GPUI renders the three-pane UI straight on the GPU. No browser, no Electron.
+Bluet is a native Bluetooth manager written in **Rust with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)**. GPUI renders the three-pane UI straight on the GPU. No browser, no Electron.
 
 Bluet uses the **BlueZ service your system already runs**, talking to it over D-Bus with `zbus`. Device names, power, pairing, connection status, battery and trust all come from BlueZ. Audio controls go through the PipeWire or PulseAudio setup you already have, via `pactl`.
 
@@ -10,8 +10,7 @@ Bluet uses the **BlueZ service your system already runs**, talking to it over D-
 
 ![Device menu open on a connected device, with Disconnect and Forget device](docs/screenshots/device-menu.png)
 
-These are screenshots of the actual app running on Arch Linux, not mockups.
-The design references I compared them with are in `design/`.
+These screenshots show the native GPUI window running under Weston with simulated Bluetooth devices and audio controls.
 
 ## Install
 
@@ -82,7 +81,7 @@ cargo build --release
 ./target/release/bluet
 ```
 
-Fonts, icons and dither textures are baked into the binary. The system services and `pactl` still come from your OS.
+Fonts and icons are baked into the binary. The system services and `pactl` still come from your OS.
 
 ## Verification
 
@@ -92,10 +91,10 @@ dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" c
 cargo build --release
 ./scripts/native-smoke.sh
 ./scripts/native-smoke.sh --capture
-./scripts/parity-check.py artifacts/bluet-native.png
+./scripts/parity-check.py artifacts/bluet-native.live.png
 ```
 
-The unit tests cover device filtering, BlueZ property mapping, audio parsing, the audio command bridge and dither texture generation. The D-Bus integration test spins up a fake BlueZ service on a private `dbus-run-session` bus and runs through real marshalling, signals, discovery, connection, trust, removal and pairing-agent confirmation and rejection. It never touches real Bluetooth hardware.
+The unit tests cover device filtering, BlueZ property mapping, audio parsing, the audio command bridge and texture generation. The D-Bus integration test spins up a fake BlueZ service on a private `dbus-run-session` bus and runs through real marshalling, signals, discovery, connection, trust, removal and pairing-agent confirmation and rejection. It never touches real Bluetooth hardware.
 
 The native smoke test opens the real GPUI window against the installed service, checks that it renders and stays up, and compares adapter and device state before and after. Under Hyprland it can also grab a screenshot with `grim`. It stays away from power, discovery, pairing, connection, trust, removal and audio write controls on purpose.
 
@@ -106,7 +105,7 @@ compositor/version, and whether startup, resizing, DPI scaling, menus and the
 native file picker work. The headless Weston CI uses a fake BlueZ bus; it does
 not replace real GNOME, Plasma, Sway, Hyprland, or Bluetooth hardware reports.
 
-`scripts/parity-check.py` compares a screenshot region by region against the committed reference frame. It corrects for the small, constant offset in where a live window lands, so a layout regression fails loudly instead of getting lost in the flat backgrounds. Point it at whichever frame `native-smoke.sh --capture` produced.
+`scripts/parity-check.py` compares a screenshot region by region against the committed reference frame. It corrects for the small, constant offset in where a live window lands, so a layout regression fails loudly instead of getting lost in the flat backgrounds. Compare captures at 1440×1000 with the same device list and selection. Use `--reference` to supply a baseline for your own hardware.
 
 ## Arch Linux package
 
@@ -195,6 +194,8 @@ The module is opt-in. It installs Bluet, turns on `hardware.bluetooth.enable`, a
 
 ## Controls
 
+Press **Ctrl+K** on the Devices page to search by device name, type or address.
+
 - Power and visibility change the real BlueZ properties on the selected adapter.
 - Add device starts a discovery session for Bluet only. Closing the dialog ends that session without stopping a scan another app is running.
 - Pairing goes through an agent Bluet registers itself. PIN, passkey, confirmation and authorization requests show up in the app, and the system's default pairing agent stays in place.
@@ -206,11 +207,17 @@ On native Linux with BlueZ OBEX available, select a paired recipient, open **Fil
 
 To receive, select the paired sender, open **File transfers**, and click **Choose folder and listen**. Bluet listens for one file for up to two minutes. Check the sender, filename, size and save folder, then choose **Accept this file** or **Decline**. Unknown-size transfers, files above 64 MiB and unapproved offers are rejected. Bluet stages the file privately and never replaces an existing file. If another Bluetooth receiving app already owns the BlueZ agent, quit it before listening. Bluet does not change the daemon's own acceptance settings.
 
-Layout, colors, typography and icons follow the Pen reference, and ordered-dither accents give texture to the sidebar, inspector, selected device, device halo, primary buttons, battery meter and pairing panels. The reference exports are in `design/`.
+## Design
 
-The dither effects are a Rust adaptation of [dither-kit-rs](https://github.com/DeepanshuMishraa/dither-kit-rs)'s Bayer8 technique and field vocabulary. Textures are generated deterministically and cached as native GPUI images behind text and controls, with no animation loop. The upstream MIT license is in `assets/licenses/DitherKit-LICENSE`.
+Bluet pairs [WCleaner’s blue desktop palette](https://github.com/suryavamsi6/wcleaner/blob/main/apps/desktop/src/precision.rs) with a dotted signal wave inspired by [Sunrise](https://github.com/suryavamsi6/wcleaner/blob/main/DESIGN.md). GPUI caches the wave at twice its display size and blurs the part behind the device inspector. Bluet also requests desktop blur for the translucent window. Compositor support varies.
 
-Inter and Geist Mono are bundled under the SIL Open Font License, and the Lucide icons are under the ISC license. License texts for dependencies and assets are in `assets/licenses/`.
+The signal wave fades in over 250 ms when you switch pages. When you select a device, a highlight sweeps across the battery dial over 600 ms. Each lit segment represents one percentage point reported by BlueZ. If the device doesn't report a level, the inspector shows “Not reported.” The moving dots next to Scanning indicate active discovery.
+
+Choose **Settings → Reduce motion** to turn off animations for this session. Set `BLUET_REDUCE_MOTION=1` to start with animations disabled.
+
+The current palette is in [src/theme.rs](src/theme.rs) and [design/tokens.json](design/tokens.json). The BlueT.pen exports in `design/` document the original interface.
+
+Geist Regular and SemiBold are static weights of the Geist variable font bundled with WCleaner. Geist and Geist Mono are licensed under the SIL Open Font License. The Lucide icons are under the ISC license. License texts for dependencies and assets are in `assets/licenses/`.
 
 ## License
 
