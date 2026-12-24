@@ -19,7 +19,7 @@ stage="dist/tarball/${name}"
 rm -rf "dist/tarball"
 install -d "$stage"
 install -Dm755 "$binary" "$stage/bin/bluet"
-# The release profile keeps symbols for local debugging; a download does not need them.
+# Also strip custom binaries supplied by the caller.
 strip --strip-unneeded "$stage/bin/bluet"
 install -Dm644 packaging/linux/dev.bluet.manager.desktop \
   "$stage/share/applications/dev.bluet.manager.desktop"
