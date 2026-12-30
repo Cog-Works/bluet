@@ -19,7 +19,7 @@ serde_json = "1.0.157"
 rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "process", "io-util"] }
-zbus = { version = "6.3", features = ["tokio"] }
+zbus = { version = "6.10", features = ["tokio"] }
 
 [profile.release]
 lto = "thin"
